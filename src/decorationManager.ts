@@ -23,8 +23,32 @@ const HIGHLIGHT_STYLES: Record<'default' | HighlightColor, { icon: string; backg
 };
 
 let highlightDecorationTypes: Map<'default' | HighlightColor, vscode.TextEditorDecorationType> | undefined;
-let fadedDecorationType: vscode.TextEditorDecorationType;
-let flashDecorationType: vscode.TextEditorDecorationType;
+let fadedDecorationType: vscode.TextEditorDecorationType | undefined;
+let flashDecorationType: vscode.TextEditorDecorationType | undefined;
+let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Dispose all decoration types and clear any pending flash timer. */
+export function disposeDecorations(): void {
+    if (flashTimer) {
+        clearTimeout(flashTimer);
+        flashTimer = undefined;
+    }
+    if (highlightDecorationTypes) {
+        for (const type of highlightDecorationTypes.values()) {
+            type.dispose();
+        }
+        highlightDecorationTypes.clear();
+        highlightDecorationTypes = undefined;
+    }
+    if (fadedDecorationType) {
+        fadedDecorationType.dispose();
+        fadedDecorationType = undefined;
+    }
+    if (flashDecorationType) {
+        flashDecorationType.dispose();
+        flashDecorationType = undefined;
+    }
+}
 
 /** Generate a data URI for the gutter icon with the specified color */
 function getGutterIconUri(color: string): vscode.Uri {
@@ -34,6 +58,7 @@ function getGutterIconUri(color: string): vscode.Uri {
 
 /** Create the shared decoration types (call once at activation) */
 export function initDecorations(context: vscode.ExtensionContext): void {
+    disposeDecorations();
     highlightDecorationTypes = new Map();
     const createHighlightType = (key: 'default' | HighlightColor) => {
         const style = HIGHLIGHT_STYLES[key];
@@ -70,9 +95,9 @@ export function initDecorations(context: vscode.ExtensionContext): void {
     for (const key of Object.keys(HIGHLIGHT_STYLES) as ('default' | HighlightColor)[]) {
         if (key !== 'default') { createHighlightType(key); }
     }
-}
 
-let flashTimer: ReturnType<typeof setTimeout> | undefined;
+    context.subscriptions.push({ dispose: disposeDecorations });
+}
 
 /**
  * Jump to a file/line range, select it, and briefly flash highlight.
@@ -99,12 +124,17 @@ export async function handleJump(message: { filePath: string; range: [number, nu
         editor.selection = new vscode.Selection(range.start, range.end);
 
         // Flash effect (500ms) — reuse singleton decoration type
-        if (flashTimer) { clearTimeout(flashTimer); }
-        editor.setDecorations(flashDecorationType, [range]);
-        flashTimer = setTimeout(() => {
-            editor.setDecorations(flashDecorationType, []);
-            flashTimer = undefined;
-        }, 500);
+        if (flashTimer) { clearTimeout(flashTimer); flashTimer = undefined; }
+        if (flashDecorationType) {
+            const flashType = flashDecorationType;
+            editor.setDecorations(flashType, [range]);
+            flashTimer = setTimeout(() => {
+                if (flashDecorationType === flashType) {
+                    editor.setDecorations(flashType, []);
+                }
+                flashTimer = undefined;
+            }, 500);
+        }
     } catch {
         vscode.window.showErrorMessage(
             `TraceNotes: Could not open file "${message.filePath}". It may have been moved or deleted.`
@@ -141,7 +171,10 @@ export function updateDecorations(
             );
         }
         if (trace.lineRange) {
-            return new vscode.Range(trace.lineRange[0], 0, trace.lineRange[1], 0);
+            return new vscode.Range(
+                new vscode.Position(trace.lineRange[0], 0),
+                new vscode.Position(trace.lineRange[1], 0),
+            );
         }
         return null;
     };
@@ -161,13 +194,17 @@ export function updateDecorations(
         }
     }
 
-    // Collect active line numbers from pre-computed ranges — no extra positionAt calls
-    // We use this to carve active lines out of faded ranges so gutter icons never
-    // physically overlap — the only reliable way to guarantee active icons win.
-    const activeLineNumbers = new Set<number>();
-    for (const { range } of activeWithRanges) {
-        for (let ln = range.start.line; ln <= range.end.line; ln++) {
-            activeLineNumbers.add(ln);
+    // Pre-index active line intervals (sorted, merged) — avoids O(lines) Set expansion
+    // and O(lines) per-line checks when carving active lines out of faded ranges.
+    const rawIntervals: [number, number][] = activeWithRanges.map(({ range }) => [range.start.line, range.end.line]);
+    rawIntervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const activeIntervals: [number, number][] = [];
+    for (const [s, e] of rawIntervals) {
+        const prev = activeIntervals[activeIntervals.length - 1];
+        if (prev && s <= prev[1] + 1) {
+            if (e > prev[1]) { prev[1] = e; }
+        } else {
+            activeIntervals.push([s, e]);
         }
     }
 
@@ -198,8 +235,8 @@ export function updateDecorations(
     }
 
     // Build decoration options for a pre-grouped color bucket.
-    // Traces with overlapping faded traces are split into per-line segments so the
-    // hover on a given line only lists the faded traces that actually cover that line.
+    // Traces with overlapping faded traces are split at overlap boundary lines so the
+    // hover on a given span only lists the faded traces that actually cover it.
     const makeOptions = (items: TraceWithRange[]): vscode.DecorationOptions[] =>
         items.flatMap(({ trace, range }) => {
             const ownNote = `**[Note]:** ${trace.note || '\u00A0\u00A0*(empty)*\u00A0\u00A0'}${trace.orphaned ? ' **(Orphaned)**' : ''}`;
@@ -208,12 +245,24 @@ export function updateDecorations(
                 return [{ range, hoverMessage: new vscode.MarkdownString(ownNote) }];
             }
 
-            // Group consecutive lines that share the same set of covering overlaps.
+            const boundaries = new Set<number>([range.start.line, range.end.line + 1]);
+            for (const o of overlaps) {
+                const s = Math.max(range.start.line, o.range.start.line);
+                const e = Math.min(range.end.line, o.range.end.line);
+                if (s <= e) {
+                    boundaries.add(s);
+                    boundaries.add(e + 1);
+                }
+            }
+            const pts = Array.from(boundaries).sort((a, b) => a - b);
+
             type Segment = { start: number; end: number; covering: TraceWithRange[] };
             const segments: Segment[] = [];
-            for (let ln = range.start.line; ln <= range.end.line; ln++) {
+            for (let k = 0; k < pts.length - 1; k++) {
+                const segStart = pts[k];
+                const segEnd = pts[k + 1] - 1;
                 const covering = overlaps.filter(
-                    o => ln >= o.range.start.line && ln <= o.range.end.line,
+                    o => segStart >= o.range.start.line && segStart <= o.range.end.line,
                 );
                 const prev = segments[segments.length - 1];
                 if (
@@ -221,9 +270,9 @@ export function updateDecorations(
                     prev.covering.length === covering.length &&
                     prev.covering.every((o, i) => o.trace.id === covering[i].trace.id)
                 ) {
-                    prev.end = ln;
+                    prev.end = segEnd;
                 } else {
-                    segments.push({ start: ln, end: ln, covering });
+                    segments.push({ start: segStart, end: segEnd, covering });
                 }
             }
 
@@ -248,7 +297,7 @@ export function updateDecorations(
         });
 
     /**
-     * Split a range into sub-ranges that skip any line in `activeLineNumbers`.
+     * Split a range into sub-ranges that skip any interval in `activeIntervals`.
      * Returns zero or more non-overlapping ranges covering the same lines minus
      * the active ones.
      */
@@ -256,28 +305,36 @@ export function updateDecorations(
         fullRange: vscode.Range,
         hoverMessage: vscode.MarkdownString,
     ): vscode.DecorationOptions[] {
-        const results: vscode.DecorationOptions[] = [];
-        let segStart: number | null = null;
-
-        for (let ln = fullRange.start.line; ln <= fullRange.end.line; ln++) {
-            if (!activeLineNumbers.has(ln)) {
-                // This line is free — start or continue a segment.
-                if (segStart === null) { segStart = ln; }
-            } else {
-                // Active line — flush any open segment before it.
-                if (segStart !== null) {
-                    results.push({
-                        range: new vscode.Range(segStart, 0, ln - 1, 0),
-                        hoverMessage,
-                    });
-                    segStart = null;
-                }
-            }
+        const start = fullRange.start.line;
+        const end = fullRange.end.line;
+        if (activeIntervals.length === 0) {
+            return [{
+                range: new vscode.Range(new vscode.Position(start, 0), new vscode.Position(end, 0)),
+                hoverMessage,
+            }];
         }
-        // Flush trailing segment.
-        if (segStart !== null) {
+        let lo = 0, hi = activeIntervals.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (activeIntervals[mid][1] < start) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        const results: vscode.DecorationOptions[] = [];
+        let cur = start;
+        for (let i = lo; i < activeIntervals.length && cur <= end; i++) {
+            const [as, ae] = activeIntervals[i];
+            if (as > end) { break; }
+            if (as > cur) {
+                results.push({
+                    range: new vscode.Range(new vscode.Position(cur, 0), new vscode.Position(as - 1, 0)),
+                    hoverMessage,
+                });
+            }
+            cur = Math.max(cur, ae + 1);
+        }
+        if (cur <= end) {
             results.push({
-                range: new vscode.Range(segStart, 0, fullRange.end.line, 0),
+                range: new vscode.Range(new vscode.Position(cur, 0), new vscode.Position(end, 0)),
                 hoverMessage,
             });
         }

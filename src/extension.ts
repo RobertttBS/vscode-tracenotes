@@ -437,6 +437,25 @@ export function activate(context: vscode.ExtensionContext) {
 
             const editor = vscode.window.activeTextEditor;
             if (editor && editor.document === event.document) {
+                const fileTraces = traceManager.getTracesForFile(editor.document.uri.fsPath);
+                if (fileTraces.length === 0 || event.contentChanges.length === 0) { return; }
+                const affectsAnyTrace = event.contentChanges.some(change => {
+                    const cs = change.rangeOffset;
+                    const ce = cs + change.rangeLength;
+                    return fileTraces.some(t => {
+                        if (!t.rangeOffset) { return true; }
+                        const [ts, te] = t.rangeOffset;
+                        if (cs > te && (!t.lineRange || !change.range || change.range.start.line > t.lineRange[1])) {
+                            return false;
+                        }
+                        if (ce < ts && (!t.lineRange || !change.range || change.range.end.line < t.lineRange[0])) {
+                            return false;
+                        }
+                        return true;
+                    });
+                });
+                if (!affectsAnyTrace) { return; }
+
                 if (decorationDebounce) { clearTimeout(decorationDebounce); }
                 decorationDebounce = setTimeout(() => {
                     updateDecorations(editor, traceManager.getActiveChildren(), traceManager.getTracesForFile(editor.document.uri.fsPath));
@@ -463,7 +482,7 @@ export function activate(context: vscode.ExtensionContext) {
                 if (fileTraces.length === 0) {
                     if (lastFocusedTraceId !== undefined) {
                         lastFocusedTraceId = undefined;
-                        provider._view?.webview.postMessage({ type: 'focusCard', id: null });
+                        provider.postMessage({ type: 'focusCard', id: null });
                     }
                     return;
                 }
@@ -483,13 +502,13 @@ export function activate(context: vscode.ExtensionContext) {
                 const matchedId = matched?.id;
                 if (matchedId && matchedId !== lastFocusedTraceId) {
                     lastFocusedTraceId = matchedId;
-                    provider._view?.webview.postMessage({
+                    provider.postMessage({
                         type: 'focusCard',
                         id: matchedId,
                     });
                 } else if (!matchedId && lastFocusedTraceId !== undefined) {
                     lastFocusedTraceId = undefined;
-                    provider._view?.webview.postMessage({
+                    provider.postMessage({
                         type: 'focusCard',
                         id: null,
                     });
@@ -558,6 +577,10 @@ export function activate(context: vscode.ExtensionContext) {
  */
 export async function deactivate(): Promise<void> {
     if (_traceManagerRef) {
-        await _traceManagerRef.flush();
+        try {
+            await _traceManagerRef.flush();
+        } finally {
+            _traceManagerRef = undefined;
+        }
     }
 }

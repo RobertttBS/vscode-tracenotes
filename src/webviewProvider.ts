@@ -9,6 +9,7 @@ import { ExtensionToWebviewMessage, WebviewToExtensionMessage } from './types';
 export class StoryboardProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'tracenotes.storyboard';
     public _view?: vscode.WebviewView;
+    private viewDisposables: vscode.Disposable[] = [];
 
     constructor(
         private readonly extensionUri: vscode.Uri,
@@ -16,15 +17,23 @@ export class StoryboardProvider implements vscode.WebviewViewProvider {
         private readonly onMessage: (msg: Exclude<WebviewToExtensionMessage, { command: 'ready' }>) => void,
     ) {}
 
+    private disposeViewListeners(): void {
+        while (this.viewDisposables.length > 0) {
+            this.viewDisposables.pop()?.dispose();
+        }
+    }
+
     resolveWebviewView(
         webviewView: vscode.WebviewView,
         _context: vscode.WebviewViewResolveContext,
         _token: vscode.CancellationToken,
     ): void {
+        this.disposeViewListeners();
         this._view = webviewView;
 
-        webviewView.onDidDispose(() => {
+        const disposeSub = webviewView.onDidDispose(() => {
             this._view = undefined;
+            this.disposeViewListeners();
         });
 
         webviewView.webview.options = {
@@ -34,7 +43,7 @@ export class StoryboardProvider implements vscode.WebviewViewProvider {
 
         webviewView.webview.html = this.getHtml(webviewView.webview);
 
-        webviewView.webview.onDidReceiveMessage(async (msg: WebviewToExtensionMessage) => {
+        const messageSub = webviewView.webview.onDidReceiveMessage(async (msg: WebviewToExtensionMessage) => {
             // Gate all webview commands behind initialization so no message
             // can read or mutate trace data before the disk load resolves.
             await this.traceManager.ensureReady();
@@ -50,6 +59,8 @@ export class StoryboardProvider implements vscode.WebviewViewProvider {
                 this.onMessage(msg);
             }
         });
+
+        this.viewDisposables.push(disposeSub, messageSub);
     }
 
     /** Send a message to the webview */
