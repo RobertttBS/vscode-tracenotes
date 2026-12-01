@@ -15,6 +15,17 @@ export function generateMarkdown(traces: TracePoint[]): string {
     return md;
 }
 
+function fenceFor(content: string): string {
+    let maxRun = 0;
+    const matches = content.match(/`+/g);
+    if (matches) {
+        for (const m of matches) {
+            if (m.length > maxRun) { maxRun = m.length; }
+        }
+    }
+    return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
 function renderTrace(t: TracePoint, index: number, depth: number): string {
     // Root = ##, child = ###, grandchild = ####
     const heading = '#'.repeat(depth + 2);
@@ -39,11 +50,14 @@ function renderTrace(t: TracePoint, index: number, depth: number): string {
         md += `${NOTE_BLOCK_START}\n${escapeNoteFences(t.note)}\n${NOTE_BLOCK_END}\n\n`;
     }
     
-    if (t.content.trim()) {
+    if (t.content.trim() || (t.filePath && t.lineRange)) {
         const endLine = t.lineRange ? t.lineRange[1] + 1 : '?';
-        md += '```' + t.lang + ` ${startLine}:${endLine}:${relativePath}` + '\n';
-        md += t.content + '\n';
-        md += '```\n\n';
+        const fence = fenceFor(t.content);
+        md += `${fence}${t.lang} ${startLine}:${endLine}:${relativePath}\n`;
+        if (t.content.length > 0) {
+            md += t.content + '\n';
+        }
+        md += `${fence}\n\n`;
     }
 
     if (t.children?.length) {

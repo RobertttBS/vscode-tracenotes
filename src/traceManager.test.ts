@@ -563,6 +563,139 @@ describe('TraceManager anchoring', () => {
         expect(m.getTracesForFile(b)).toEqual([t, n]);
         expectIndexConsistent(m);
     });
+
+    it('resumes validation via debounce timer when a pure right-shift edit interrupts tab-switch validateDocumentNow', async () => {
+        vi.useFakeTimers();
+        const file = path.join(workspace.workspaceFolders![0].uri.fsPath, 'tabSwitchEdit.ts');
+        // External drift: trace originally at [0, SNIPPET.length] now lives after a header
+        const driftedText = '// external header\n' + CODE;
+        fs.writeFileSync(file, driftedText);
+        const m = await makeManager();
+        const t = note('drifted', {
+            filePath: file,
+            rangeOffset: [0, SNIPPET.length],
+            lineRange: [0, 0],
+            content: SNIPPET,
+        });
+        m.add(t);
+
+        const docV1 = makeDoc(file, driftedText, 1);
+        const docV2 = makeDoc(file, '\n' + driftedText, 2);
+        workspace.textDocuments = [docV1];
+
+        const origRecover = (m as any).recoverTracePoints.bind(m);
+        let hooked = false;
+        (m as any).recoverTracePoints = async (...args: any[]) => {
+            if (!hooked) {
+                hooked = true;
+                // User types a newline at offset 0 (above all traces) while tab-switch validation is running
+                workspace.textDocuments = [docV2];
+                m.handleTextDocumentChange({
+                    document: docV2,
+                    contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: '\n' }],
+                } as any);
+            }
+            return origRecover(...args);
+        };
+
+        try {
+            await m.validateDocumentNow(docV1);
+            expect((m as any).validationDebounceTimer).toBeDefined();
+
+            await vi.advanceTimersByTimeAsync(550);
+            const expectedStart = ('\n' + driftedText).indexOf(SNIPPET);
+            expect(t.orphaned).toBeFalsy();
+            expect(t.rangeOffset).toEqual([expectedStart, expectedStart + SNIPPET.length]);
+            expectIndexConsistent(m);
+        } finally {
+            m.dispose();
+            workspace.textDocuments = [];
+            vi.useRealTimers();
+        }
+    });
+
+    it('cancels validateActiveTreeBackground on file edit so slow search cannot overwrite post-edit positions', async () => {
+        const file = path.join(workspace.workspaceFolders![0].uri.fsPath, 'bgEdit.ts');
+        const initial = '// drifted\n' + CODE;
+        fs.writeFileSync(file, initial);
+        const m = await makeManager();
+        const t = note('bg', {
+            filePath: file,
+            rangeOffset: [0, SNIPPET.length],
+            lineRange: [0, 0],
+            content: SNIPPET,
+        });
+        m.add(t);
+
+        const preEditStart = initial.indexOf(SNIPPET);
+        const editedPrefix = '// user typed several lines\n// line 2\n';
+        const postEdit = editedPrefix + initial;
+        const postEditStart = postEdit.indexOf(SNIPPET);
+
+        const origRecover = (m as any).recoverTracePoints.bind(m);
+        (m as any).recoverTracePoints = async () => {
+            // While slow background search is running, user edits the file at offset 0:
+            // first anchor t at preEditStart then shift by editedPrefix via handleTextDocumentChange
+            t.rangeOffset = [preEditStart, preEditStart + SNIPPET.length];
+            t.lineRange = [2, 2];
+            m.handleTextDocumentChange({
+                document: makeDoc(file, postEdit, 2),
+                contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: editedPrefix }],
+            } as any);
+            // Slow search resolves with stale pre-edit offset!
+            return { offset: [preEditStart, preEditStart + SNIPPET.length] as [number, number], uri: Uri.file(file) };
+        };
+
+        try {
+            await m.validateActiveTreeBackground(true);
+            // Must keep the post-edit shifted offset, NOT the stale pre-edit recovery offset
+            expect(t.rangeOffset).toEqual([postEditStart, postEditStart + SNIPPET.length]);
+            expectIndexConsistent(m);
+        } finally {
+            (m as any).recoverTracePoints = origRecover;
+            m.dispose();
+        }
+    });
+
+    it('does not abort validateActiveTreeBackground for edits to untraced files or save-only events', async () => {
+        const dir = workspace.workspaceFolders![0].uri.fsPath;
+        const fileA = path.join(dir, 'bgKeepA.ts');
+        const fileB = path.join(dir, 'bgKeepB.ts');
+        const drifted = '// drifted\n' + CODE;
+        fs.writeFileSync(fileA, drifted);
+        fs.writeFileSync(fileB, drifted);
+        const m = await makeManager();
+        const opts = { rangeOffset: [0, SNIPPET.length] as [number, number], lineRange: [0, 0] as [number, number], content: SNIPPET };
+        const a = note('a', { filePath: fileA, ...opts });
+        const b = note('b', { filePath: fileB, ...opts });
+        m.add(a);
+        m.add(b);
+
+        const origRecover = (m as any).recoverTracePoints.bind(m);
+        let calls = 0;
+        (m as any).recoverTracePoints = async (...args: any[]) => {
+            if (calls++ === 0) {
+                // Typing in a file with no traces, and a save (no contentChanges) of a traced file.
+                m.handleTextDocumentChange({
+                    document: makeDoc(path.join(dir, 'untraced.md'), 'x', 2),
+                    contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: 'x' }],
+                } as any);
+                m.handleTextDocumentChange({ document: makeDoc(fileA, drifted, 1), contentChanges: [] } as any);
+            }
+            return origRecover(...args);
+        };
+
+        try {
+            await m.validateActiveTreeBackground(true);
+            expect(calls).toBe(2);
+            expect(a.orphaned).toBeFalsy();
+            expect(b.orphaned).toBeFalsy();
+            expect(b.rangeOffset).toEqual([drifted.indexOf(SNIPPET), drifted.indexOf(SNIPPET) + SNIPPET.length]);
+        } finally {
+            (m as any).recoverTracePoints = origRecover;
+            m.dispose();
+        }
+    });
 });
 
 // ── Persistence ──────────────────────────────────────────────────
@@ -748,5 +881,246 @@ describe('TraceManager persistence', () => {
         fs.writeFileSync(path.join(sub, 'config'), '[remote "origin"]\n\turl = https://github.com/me/sub.git\n');
         fs.writeFileSync(path.join(root, '.git'), `gitdir: ${path.relative(root, sub)}\n`);
         expect(await resolveProjectId(Uri.file(root) as any)).toEqual({ id: 'github.com/me/sub', source: 'git origin' });
+    });
+
+    it('reloadFromDisk resets activeGroupId cleanly when external window deleted the active group', async () => {
+        const m1 = await makeManager(makeContext('ws'));
+        const group = note('group');
+        const inner = note('inner');
+        const survivor = note('survivor');
+        m1.add(group);
+        m1.enterGroup(group.id);
+        m1.add(inner);
+        m1.exitGroup();
+        m1.add(survivor);
+        m1.enterGroup(group.id);
+        await m1.flush();
+
+        const m2 = await makeManager(makeContext('ws2'));
+        m2.remove(group.id);
+        await m2.flush();
+
+        await (m1 as any).reloadFromDisk();
+        expect(m1.getActiveGroupId()).toBeNull();
+        expect(names(m1.getAll())).toEqual(['survivor']);
+        expect(m1.findTraceById(group.id)).toBeUndefined();
+        expect(m1.findTraceById(inner.id)).toBeUndefined();
+        expectIndexConsistent(m1);
+    });
+
+    it('reloadFromDisk keeps per-checkout positions across multiple trees while picking up shared updates', async () => {
+        const rootA = workspace.workspaceFolders![0].uri.fsPath;
+        const m1 = await makeManager(makeContext('ws'));
+        const t1 = note('t1', { filePath: path.join(rootA, 'src', 'a.ts'), rangeOffset: [10, 20], lineRange: [1, 1] });
+        m1.add(t1);
+        m1.createTree('Second');
+        const t2 = note('t2', { filePath: path.join(rootA, 'src', 'b.ts'), rangeOffset: [30, 40], lineRange: [2, 2] });
+        m1.add(t2);
+        await m1.flush();
+
+        // Simulate checkout 1 shifting t1 via edit (positions-only save)
+        m1.switchTree(m1.getTreeList()[0].id);
+        m1.handleTextDocumentChange({
+            document: makeDoc(path.join(rootA, 'src', 'a.ts'), '// shifted\n'.repeat(2) + 'code', 2),
+            contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: '// shifted\n'.repeat(2) }],
+        } as any);
+        await m1.flush();
+        const shiftedOffset = [...t1.rangeOffset];
+
+        // External checkout 2 adds a card to Second tree and saves shared data
+        const rootB = openFolder('ws2');
+        const m2 = await makeManager(makeContext('ws2'));
+        m2.switchTree(m2.getTreeList()[1].id);
+        m2.add(note('t3', { filePath: path.join(rootB, 'src', 'c.ts'), rangeOffset: [5, 15], lineRange: [0, 0] }));
+        await m2.flush();
+
+        // Checkout 1 reloads from disk
+        openFolder('ws');
+        await (m1 as any).reloadFromDisk();
+        expect(m1.getAllTrees()).toHaveLength(2);
+        expect(m1.findTraceById(t1.id)!.rangeOffset).toEqual(shiftedOffset);
+        m1.switchTree(m1.getTreeList()[1].id);
+        expect(names(m1.getAll())).toEqual(['t2', 't3']);
+        expect(m1.getAll()[1].filePath).toBe(path.join(rootA, 'src', 'c.ts'));
+        expectIndexConsistent(m1);
+    });
+
+    it('importTraceTree creates a new active tree, resets activeGroupId, and maintains index consistency', async () => {
+        const m = await makeManager(makeContext('ws'));
+        const g = note('existing-group');
+        m.add(g);
+        m.enterGroup(g.id);
+        expect(m.getActiveGroupId()).toBe(g.id);
+
+        const md = [
+            '# Trace Export',
+            '',
+            '## 1. %%Important%% Root One',
+            '',
+            '### 1. Child One',
+            '',
+            '## 2. %%Tip%% Root Two',
+        ].join('\n');
+
+        await m.importTraceTree(md, 'Imported Tree');
+        expect(m.getActiveTreeData()!.name).toBe('Imported Tree');
+        expect(m.getActiveGroupId()).toBeNull();
+        expect(names(m.getAll())).toEqual(['Root One', 'Root Two']);
+        expect(m.getAll()[0].highlight).toBe('red');
+        expect(m.getAll()[1].highlight).toBe('green');
+        expect(names(m.getAll()[0].children!)).toEqual(['Child One']);
+        expectIndexConsistent(m);
+    });
+});
+
+// ── R2 Index Consistency & Flush Serialization ───────────────────
+
+describe('TraceManager R2 consistency & flush serialization', () => {
+    it('createTree resets activeGroupId and persists it', async () => {
+        const ctx = makeContext();
+        const m = await makeManager(ctx);
+        const g = note('g');
+        m.add(g);
+        m.enterGroup(g.id);
+        expect(m.getActiveGroupId()).toBe(g.id);
+
+        m.createTree('Second');
+        expect(m.getActiveGroupId()).toBeNull();
+        expect(ctx.workspaceState.get('tracenotes.activeGroupId')).toBeUndefined();
+        expectIndexConsistent(m);
+    });
+
+    it('moveToChild ignores missing targetId and enforces MAX_DEPTH for nested subtrees', async () => {
+        const m = await makeManager();
+        const a = note('a');
+        m.add(a);
+        m.moveToChild(a.id, 'missing-target-id');
+        expect(m.findTraceById(a.id)).toBeDefined();
+        expect(names(m.getAll())).toEqual(['a']);
+        expectIndexConsistent(m);
+
+        // Build a 9-level chain (depths 0..8) and a 2-level subtree (height = 2)
+        const chain: TracePoint[] = [];
+        for (let d = 0; d < MAX_DEPTH - 1; d++) {
+            const c = note(`c${d}`);
+            m.add(c);
+            chain.push(c);
+            if (d < MAX_DEPTH - 2) { m.enterGroup(c.id); }
+        }
+        m.jumpToGroup(null);
+        const subRoot = note('subRoot');
+        const subLeaf = note('subLeaf');
+        m.add(subRoot);
+        m.enterGroup(subRoot.id);
+        m.add(subLeaf);
+        m.jumpToGroup(null);
+
+        // Moving height-2 subtree under depth-8 node would push subLeaf to depth 10 (exceeding MAX_DEPTH=10)
+        m.moveToChild(subRoot.id, chain[MAX_DEPTH - 2].id);
+        expect(m.getParentGroupId(subRoot.id)).toBeNull();
+        expectIndexConsistent(m);
+    });
+
+    it('reorder deduplicates ids and preserves omitted active children', async () => {
+        const m = await makeManager();
+        const [a, b, c] = [note('a'), note('b'), note('c')];
+        [a, b, c].forEach(t => m.add(t));
+
+        m.reorder([b.id, b.id]);
+        expect(names(m.getAll())).toEqual(['b', 'a', 'c']);
+        expectIndexConsistent(m);
+    });
+
+    it('relocateTrace uses fileIndexKey consistently for non-file URI schemes', async () => {
+        const m = await makeManager();
+        const a = note('a', { filePath: '/ws/old.ts' });
+        m.add(a);
+        const untitledDoc = {
+            uri: { scheme: 'untitled', fsPath: 'Untitled-1', toString: () => 'untitled:Untitled-1' },
+            languageId: 'plaintext',
+            getText: () => 'hello',
+            offsetAt: () => 0,
+        } as any;
+        m.relocateTrace(a.id, untitledDoc, { start: new Position(0, 0), end: new Position(0, 5) } as any);
+        expect(m.getTracesForFile('Untitled-1')).toEqual([a]);
+        expectIndexConsistent(m);
+    });
+
+    it('switchProject(false) clears removeUndoStack so undoRemove does not leak across projects', async () => {
+        config.projectId = 'proj-one';
+        const m = await makeManager();
+        const doomed = note('doomed-in-p1');
+        m.add(doomed);
+        m.remove(doomed.id);
+
+        config.projectId = 'proj-two';
+        await m.switchProject(false);
+        expect(m.undoRemove()).toBeNull();
+        expect(m.getAll()).toEqual([]);
+        expectIndexConsistent(m);
+    });
+
+    it('flush serializes concurrent calls and waits for in-flight write plus newly dirtied state', async () => {
+        const m = await makeManager();
+        m.add(note('first'));
+
+        const storage = (m as any).fileStorage;
+        const origSave = storage.save.bind(storage);
+        let saveCount = 0;
+        let releaseFirstSave!: () => void;
+        const firstSaveStarted = new Promise<void>(resolve => {
+            storage.save = async (trees: any) => {
+                saveCount++;
+                if (saveCount === 1) {
+                    resolve();
+                    await new Promise<void>(r => { releaseFirstSave = r; });
+                }
+                return origSave(trees);
+            };
+        });
+
+        const p1 = m.flush();
+        await firstSaveStarted;
+
+        // While p1 is mid-write, add another card and call flush() again (simulating deactivate())
+        m.add(note('second'));
+        let p2Resolved = false;
+        const p2 = m.flush().then(() => { p2Resolved = true; });
+
+        await Promise.resolve();
+        expect(p2Resolved).toBe(false);
+
+        releaseFirstSave();
+        await Promise.all([p1, p2]);
+        expect(p2Resolved).toBe(true);
+
+        const reloaded = await makeManager();
+        expect(names(reloaded.getAll())).toEqual(['first', 'second']);
+    });
+
+    it('dispose cleans up fileStorage logger, close listener, undo stack, and text caches', async () => {
+        let closeDisposed = false;
+        let loggerDisposed = false;
+        const origOnClose = workspace.onDidCloseTextDocument;
+        workspace.onDidCloseTextDocument = () => ({ dispose: () => { closeDisposed = true; } });
+        const ctx = makeContext();
+        const m = new TraceManager(ctx);
+        await m.ensureReady();
+        workspace.onDidCloseTextDocument = origOnClose;
+
+        (m as any).fileStorage.logger.dispose = () => { loggerDisposed = true; };
+        const t = note('temp');
+        m.add(t);
+        m.remove(t.id);
+        (m as any).normalizeFullText('abc   def');
+        (m as any).lowerFullText('ABC');
+
+        m.dispose();
+        expect(closeDisposed).toBe(true);
+        expect(loggerDisposed).toBe(true);
+        expect((m as any).normTextCache).toBeNull();
+        expect((m as any).lowerTextCache).toBeNull();
+        expect((m as any).removeUndoStack).toEqual([]);
+        expect(m.undoRemove()).toBeNull();
     });
 });

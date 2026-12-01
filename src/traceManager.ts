@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { TracePoint, TraceTree, MAX_DEPTH, HIGHLIGHT_TO_TAG, HighlightColor, NOTE_BLOCK_START, NOTE_BLOCK_END, unescapeNoteFence } from './types';
+import { TracePoint, TraceTree, MAX_DEPTH, HIGHLIGHT_TO_TAG, HighlightColor, NOTE_BLOCK_START, NOTE_BLOCK_END, unescapeNoteFence, ExtensionToWebviewMessage } from './types';
 import { FileStorageManager, mergeTrees } from './storage/FileStorageManager';
 import { dedent } from './collector';
 import * as fs from 'fs';
@@ -10,6 +10,10 @@ const RE_ZERO_WIDTH  = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
 const RE_WHITESPACE  = /\s+/g;
 const RE_DIGIT_RUN   = /\d+/g;
 const RE_WHITESPACE1 = /\s/;
+// "…" and '…' stop at a line end: a window that starts inside a string (or a
+// stray apostrophe) would otherwise flip string/code for everything after it.
+const RE_TOKEN = /(\/\*[\s\S]*?\*\/)|(\/\/[^\r\n]*)|("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`)|([a-zA-Z_$][a-zA-Z0-9_$]*|#\w+|::|->|[*&]|\b\d+\b|[{}()\[\];,.=+\-*/<>!?:|~^%])/g;
+const WORKSPACE_SEARCH_EXCLUDE = '**/{node_modules,.git,dist,build,out}/**';
 
 // Char-code classifiers for the hot offset-mapping loops in findNormalized \u2014
 // equivalent to /\s/, the zero-width set, and /\d/ but without a regex call per char.
@@ -102,16 +106,23 @@ export class TraceManager implements vscode.Disposable {
     private persistenceDebounceTimer: NodeJS.Timeout | undefined;
     private validationCts: vscode.CancellationTokenSource | undefined;
     private treeValidationCts: vscode.CancellationTokenSource | undefined;
-    // `nextIndex` is the resume position when a pass exhausts VALIDATION_BUDGET_MS
-    // mid-document, so the next slice picks up where it stopped instead of
-    // re-checking (and re-recovering) the leading traces from index 0.
-    private pendingValidationDocs: Map<string, { uri: vscode.Uri; version: number; nextIndex?: number }> = new Map();
+    private treeGeneration = 0;
+    private disposables: vscode.Disposable[] = [];
+    // `remainingTraces` is the snapshot of unvisited traces when a pass exhausts
+    // VALIDATION_BUDGET_MS mid-document, so the next slice resumes cleanly even if
+    // earlier traces relocated out of traceIndex.
+    private pendingValidationDocs: Map<string, { uri: vscode.Uri; version: number; remainingTraces?: TracePoint[] }> = new Map();
     // In-flight on-demand validations, keyed by URI — dedupes overlapping
     // validateDocumentNow calls (e.g. rapid tab switches) so the same document's
     // traces aren't mutated by two concurrent passes.
     private inFlightValidations: Map<string, Promise<void>> = new Map();
+    private inFlightValidationCts: Map<string, vscode.CancellationTokenSource> = new Map();
+    private activeQueueDocUri: string | undefined;
     // When each orphaned trace last failed a cross-workspace search (see validateDocumentTraces).
     private crossFileMisses = new WeakMap<TracePoint, number>();
+    // Cache of fuzzy-verified live slices so subsequent passes skip re-running Tier C DP
+    // when the live slice at rangeOffset is unchanged (without mutating trace.content).
+    private fuzzyVerifiedCache = new WeakMap<TracePoint, { version: number; verifiedText: string }>();
     private static readonly CROSS_FILE_RETRY_MS = 30_000;
 
     // Initialization readiness
@@ -121,6 +132,7 @@ export class TraceManager implements vscode.Disposable {
     private isDirty: boolean = false;
     // Only this folder's positions changed (validation / edit shifts) — see persistPositions
     private positionsDirty: boolean = false;
+    private flushQueue: Promise<void> = Promise.resolve();
 
     // Watches the project's shared trees file; reloads are serialized through reloadChain
     private storageWatcher: vscode.Disposable | undefined;
@@ -152,10 +164,15 @@ export class TraceManager implements vscode.Disposable {
             vscode.window.showErrorMessage('TraceNotes failed to load your data. Check the Output panel (TraceNotes Storage) for details.');
         });
 
-        // Cleanup validation queue when documents are closed to avoid memory leaks
-        context.subscriptions.push(
+        // Cleanup validation queue & cancel in-flight on-demand validation when documents close
+        this.disposables.push(
             vscode.workspace.onDidCloseTextDocument(doc => {
-                this.pendingValidationDocs.delete(doc.uri.toString());
+                const uriStr = doc.uri.toString();
+                this.pendingValidationDocs.delete(uriStr);
+                const cts = this.inFlightValidationCts.get(uriStr);
+                if (cts) {
+                    cts.cancel();
+                }
             })
         );
     }
@@ -169,38 +186,63 @@ export class TraceManager implements vscode.Disposable {
         await this._readyPromise;
     }
 
+    private cancelTreeValidation(): void {
+        this.treeGeneration++;
+        if (this.treeValidationCts) {
+            this.treeValidationCts.cancel();
+            this.treeValidationCts.dispose();
+            this.treeValidationCts = undefined;
+        }
+    }
+
     /** * IMPORTANT: Clean up all resources when the extension deactivates 
      * or the manager is destroyed to prevent memory leaks.
      */
     public dispose(): void {
-        this._onDidChangeTraces.dispose();
+        this._onDidChangeTraces.dispose?.();
         this.storageWatcher?.dispose();
+        this.disposables.forEach(d => d.dispose());
+        this.disposables = [];
+        this.fileStorage.dispose();
 
         if (this.validationCts) {
             this.validationCts.cancel();
             this.validationCts.dispose();
+            this.validationCts = undefined;
         }
-        if (this.treeValidationCts) {
-            this.treeValidationCts.cancel();
-            this.treeValidationCts.dispose();
+        this.cancelTreeValidation();
+        for (const cts of this.inFlightValidationCts.values()) {
+            cts.cancel();
+            cts.dispose();
         }
+        this.inFlightValidationCts.clear();
+        this.inFlightValidations.clear();
+
         if (this.validationDebounceTimer) {
             clearTimeout(this.validationDebounceTimer);
+            this.validationDebounceTimer = undefined;
         }
         if (this.persistenceDebounceTimer) {
             clearTimeout(this.persistenceDebounceTimer);
+            this.persistenceDebounceTimer = undefined;
         }
 
         this.pendingValidationDocs.clear();
         this.traceIndex.clear();
         this.traceIdMap.clear();
         this.parentIdMap.clear();
+        this.normTextCache = null;
+        this.lowerTextCache = null;
+        this.removeUndoStack = [];
+        this.fuzzyVerifiedCache = new WeakMap();
+        this.crossFileMisses = new WeakMap();
     }
 
     // ── Persistence ──────────────────────────────────────────────
 
     /** Sets up a safe empty default so the manager is usable before file I/O finishes. */
     private initializeDefaults(): void {
+        this.cancelTreeValidation();
         this.trees = [{
             id: 'default',
             name: 'Default Trace',
@@ -309,6 +351,9 @@ export class TraceManager implements vscode.Disposable {
         if (mergeCurrent) {
             loaded = mergeTrees(loaded, current, vscode.workspace.workspaceFolders?.[0]?.name ?? 'merged');
         }
+        if (!mergeCurrent) {
+            this.removeUndoStack = [];
+        }
         if (loaded.length === 0) {
             this.initializeDefaults();
         } else {
@@ -344,6 +389,7 @@ export class TraceManager implements vscode.Disposable {
 
     /** Replaces the trees, keeping this window's tree/group cursor when it still exists. */
     private applyLoadedTrees(loaded: TraceTree[]): void {
+        this.cancelTreeValidation();
         this.trees = loaded;
         if (!this.trees.some(t => t.id === this.activeTreeId)) {
             this.activeTreeId = this.trees[0].id;
@@ -396,26 +442,35 @@ export class TraceManager implements vscode.Disposable {
      * Must be called during the extension's `deactivate` lifecycle event
      * to prevent data loss when VS Code closes while a debounced save is pending.
      */
-    public async flush(): Promise<void> {
+    public flush(): Promise<void> {
         // Cancel any pending debounced save — we're doing it now.
         if (this.persistenceDebounceTimer) {
             clearTimeout(this.persistenceDebounceTimer);
             this.persistenceDebounceTimer = undefined;
         }
 
-        if (!this.isDirty && !this.positionsDirty) {
-            return; // Nothing new to write
-        }
+        const run = this.flushQueue.then(() => this.drainFlush());
+        this.flushQueue = run.catch(() => {});
+        return run;
+    }
 
-        const full = this.isDirty; // a full save also writes positions
-        this.isDirty = false; // Optimistically clear before the async write
-        this.positionsDirty = false;
-        let ok = false;
-        try {
-            ok = await (full ? this.fileStorage.save(this.trees) : this.fileStorage.savePositions(this.trees));
-        } finally {
-            // Revert on failure (thrown or reported) so the next flush retries
-            if (!ok) { if (full) { this.isDirty = true; } else { this.positionsDirty = true; } }
+    private async drainFlush(): Promise<void> {
+        while (this.isDirty || this.positionsDirty) {
+            const full = this.isDirty; // a full save also writes positions
+            const hadPositions = this.positionsDirty;
+            this.isDirty = false; // Optimistically clear before the async write
+            this.positionsDirty = false;
+            let ok = false;
+            try {
+                ok = await (full ? this.fileStorage.save(this.trees) : this.fileStorage.savePositions(this.trees));
+            } finally {
+                // Revert on failure (thrown or reported) so the next flush retries
+                if (!ok) {
+                    if (full) { this.isDirty = true; }
+                    if (hadPositions) { this.positionsDirty = true; }
+                }
+            }
+            if (!ok) { break; }
         }
     }
 
@@ -460,6 +515,7 @@ export class TraceManager implements vscode.Disposable {
     }
 
     public createTree(name: string): void {
+        this.cancelTreeValidation();
         const newTree: TraceTree = {
             id: crypto.randomUUID(),
             name: name || 'Untitled Trace',
@@ -469,10 +525,12 @@ export class TraceManager implements vscode.Disposable {
         };
         this.trees.push(newTree);
         this.activeTreeId = newTree.id;
+        this.activeGroupId = null;
 
         this.rebuildTraceIndex();
         this.persist();
         this.persistActiveTree();
+        this.persistActiveGroup();
         this._onDidChangeTraces.fire();
     }
 
@@ -485,75 +543,93 @@ export class TraceManager implements vscode.Disposable {
             this.rebuildTraceIndex();
             this._onDidChangeTraces.fire();
 
-            this.validateActiveTreeBackground();
+            this.validateActiveTreeBackground(false);
         }
     }
 
     /** Re-anchor every trace of the active tree against the files (also run on tree switch). */
-    public async validateActiveTreeBackground(): Promise<void> {
+    public async validateActiveTreeBackground(bypassCrossFileCache: boolean = false): Promise<void> {
         if (this.treeValidationCts) {
             this.treeValidationCts.cancel();
             this.treeValidationCts.dispose();
+            this.treeValidationCts = undefined;
         }
 
         const cts = new vscode.CancellationTokenSource();
         this.treeValidationCts = cts;
         const token = cts.token;
+        const gen = this.treeGeneration;
 
         const traces = this.getAllFlat();
+        const docAdapterCache = new Map<string, ITraceDocument | undefined>();
+        const fileTextCache = new Map<string, string | null>();
+        const findFilesCache = new Map<string, vscode.Uri[]>();
         let stateChanged = false;
 
-        for (const trace of traces) {
-            if (token.isCancellationRequested) {
-                return;
+        try {
+            for (const trace of traces) {
+                if (token.isCancellationRequested || gen !== this.treeGeneration) {
+                    break;
+                }
+
+                const originalOffset = trace.rangeOffset ? [...trace.rangeOffset] : null;
+                const originalOrphaned = trace.orphaned;
+                const originalHighlight = trace.highlight;
+                const originalLineRange = trace.lineRange ? [...trace.lineRange] : null;
+                const originalFilePath = trace.filePath;
+
+                await this.validateAndRecover(
+                    trace,
+                    true,
+                    token,
+                    docAdapterCache,
+                    fileTextCache,
+                    findFilesCache,
+                    bypassCrossFileCache,
+                );
+
+                if (token.isCancellationRequested || gen !== this.treeGeneration) {
+                    break;
+                }
+
+                // Cross-file recovery rewrites filePath; keep traceIndex bucketed by it.
+                const filePathChanged = originalFilePath !== trace.filePath;
+                if (filePathChanged) {
+                    this.moveTraceInFileIndex(trace, this.fileIndexKey(originalFilePath), this.fileIndexKey(trace.filePath));
+                }
+
+                const offsetChanged = (!originalOffset && !!trace.rangeOffset) || 
+                                      (!!originalOffset && !!trace.rangeOffset && (originalOffset[0] !== trace.rangeOffset[0] || originalOffset[1] !== trace.rangeOffset[1]));
+                const orphanedChanged = originalOrphaned !== trace.orphaned;
+                const highlightChanged = originalHighlight !== trace.highlight;
+                const lineRangeChanged = (!originalLineRange && !!trace.lineRange) || 
+                                         (!!originalLineRange && !!trace.lineRange && (originalLineRange[0] !== trace.lineRange[0] || originalLineRange[1] !== trace.lineRange[1]));
+
+                if (offsetChanged || orphanedChanged || highlightChanged || lineRangeChanged || filePathChanged) {
+                    stateChanged = true;
+                }
+
+                // Yield to event loop to avoid freezing UI
+                await new Promise(resolve => setTimeout(resolve, 0));
             }
 
-            const originalOffset = trace.rangeOffset ? [...trace.rangeOffset] : null;
-            const originalOrphaned = trace.orphaned;
-            const originalHighlight = trace.highlight;
-            const originalLineRange = trace.lineRange ? [...trace.lineRange] : null;
-            const originalFilePath = trace.filePath;
-
-            await this.validateAndRecover(trace, true, token);
-
-            // Cross-file recovery rewrites filePath; keep traceIndex bucketed by it.
-            const filePathChanged = originalFilePath !== trace.filePath;
-            if (filePathChanged) {
-                this.moveTraceInFileIndex(trace, this.fileIndexKey(originalFilePath), this.fileIndexKey(trace.filePath));
+            if (gen === this.treeGeneration && stateChanged) {
+                this.persistPositions();
+                this._onDidChangeTraces.fire();
             }
-
-            if (token.isCancellationRequested) {
-                return;
+        } finally {
+            cts.dispose();
+            if (this.treeValidationCts === cts) {
+                this.treeValidationCts = undefined;
             }
-
-            const offsetChanged = (!originalOffset && !!trace.rangeOffset) || 
-                                  (!!originalOffset && !!trace.rangeOffset && (originalOffset[0] !== trace.rangeOffset[0] || originalOffset[1] !== trace.rangeOffset[1]));
-            const orphanedChanged = originalOrphaned !== trace.orphaned;
-            const highlightChanged = originalHighlight !== trace.highlight;
-            const lineRangeChanged = (!originalLineRange && !!trace.lineRange) || 
-                                     (!!originalLineRange && !!trace.lineRange && (originalLineRange[0] !== trace.lineRange[0] || originalLineRange[1] !== trace.lineRange[1]));
-
-            if (offsetChanged || orphanedChanged || highlightChanged || lineRangeChanged || filePathChanged) {
-                stateChanged = true;
-            }
-
-            // Yield to event loop to avoid freezing UI
-            await new Promise(resolve => setTimeout(resolve, 0));
-        }
-
-        if (!token.isCancellationRequested && stateChanged) {
-            this.persistPositions();
-            this._onDidChangeTraces.fire();
-        }
-
-        if (this.treeValidationCts === cts) {
-            this.treeValidationCts = undefined;
         }
     }
 
     public deleteTree(id: string): void {
         const idx = this.trees.findIndex(t => t.id === id);
         if (idx === -1) { return; }
+
+        this.cancelTreeValidation();
 
         if (this.trees.length <= 1) {
             this.trees[0].name = 'Default Trace';
@@ -628,19 +704,27 @@ export class TraceManager implements vscode.Disposable {
         }
 
         const targetDepth = this.getDepth(targetId);
-        if (targetDepth >= MAX_DEPTH - 1) {
+        if (targetDepth < 0) return;
+        if (targetDepth + 1 + this.height([trace]) > MAX_DEPTH) {
             vscode.window.showErrorMessage("TraceNotes: Maximum trace depth reached.");
             this._onDidChangeTraces.fire();
             return;
         }
 
+        const target = this.findTraceById(targetId);
+        if (!target) return;
+
         this.removeFromTree(traceId);
 
-        const target = this.findTraceById(targetId);
-        if (target) {
-            if (!target.children) { target.children = []; }
-            target.children.unshift(trace); // Insert at the top for better UX
-            this.parentIdMap.set(traceId, targetId);
+        if (!target.children) { target.children = []; }
+        target.children.unshift(trace); // Insert at the top for better UX
+        this.parentIdMap.set(traceId, targetId);
+
+        let group = this.activeGroupId;
+        while (group !== null && this.getDepth(group) >= MAX_DEPTH - 1) { group = this.findParentTraceId(group); }
+        if (group !== this.activeGroupId) {
+            this.activeGroupId = group;
+            this.persistActiveGroup();
         }
 
         this.persist();
@@ -853,9 +937,19 @@ export class TraceManager implements vscode.Disposable {
         const children = this.getActiveChildren();
         const map = new Map(children.map(t => [t.id, t]));
         const reordered: TracePoint[] = [];
+        const seen = new Set<string>();
         for (const id of orderedIds) {
+            if (seen.has(id)) { continue; }
             const t = map.get(id);
-            if (t) { reordered.push(t); }
+            if (t) {
+                seen.add(id);
+                reordered.push(t);
+            }
+        }
+        for (const t of children) {
+            if (!seen.has(t.id)) {
+                reordered.push(t);
+            }
         }
         children.length = 0;
         children.push(...reordered);
@@ -924,9 +1018,11 @@ export class TraceManager implements vscode.Disposable {
         trace.content = cleanContent;
         trace.lang = document.languageId;
         trace.orphaned = false;
+        this.fuzzyVerifiedCache.delete(trace);
+        this.crossFileMisses.delete(trace);
 
         if (isDifferentFile) {
-            this.moveTraceInFileIndex(trace, this.fileIndexKey(oldFilePath), document.uri.toString());
+            this.moveTraceInFileIndex(trace, this.fileIndexKey(oldFilePath), this.fileIndexKey(newFilePath));
         }
 
         this.persist();
@@ -975,6 +1071,7 @@ export class TraceManager implements vscode.Disposable {
 
     public async importAllTrees(incoming: TraceTree[]): Promise<void> {
         if (incoming.length === 0) { return; }
+        this.cancelTreeValidation();
         const existingIds = new Set(this.trees.map(t => t.id));
         let firstImportedId: string | null = null;
         for (const tree of incoming) {
@@ -1001,7 +1098,7 @@ export class TraceManager implements vscode.Disposable {
         this._onDidChangeTraces.fire();
     }
 
-    public getWorkspaceSyncPayload(): any {
+    public getWorkspaceSyncPayload(): Extract<ExtensionToWebviewMessage, { type: 'syncWorkspace' }>['payload'] {
         const active = this.getActiveTree();
         const basicPayload = active
             ? { treeId: active.id, treeName: active.name, traces: active.traces }
@@ -1022,6 +1119,7 @@ export class TraceManager implements vscode.Disposable {
     }
 
     public clear(): void {
+        this.cancelTreeValidation();
         const activeTree = this.getActiveTree();
         if (activeTree) {
             activeTree.traces = [];
@@ -1116,21 +1214,40 @@ export class TraceManager implements vscode.Disposable {
     public handleTextDocumentChange(event: vscode.TextDocumentChangeEvent): void {
         const document = event.document;
         const docUriStr = document.uri.toString();
+        const indexKey = this.fileIndexKey(document.uri.fsPath);
 
         // Fast-path lookup
-        if (!this.traceIndex.has(docUriStr)) {
+        if (!this.traceIndex.has(indexKey)) {
             return;
         }
 
-        const tracesInFile = this.traceIndex.get(docUriStr);
+        const tracesInFile = this.traceIndex.get(indexKey);
         if (!tracesInFile || tracesInFile.size === 0) return;
+
+        // Cancel in-flight validation so stale recovery won't overwrite edits. The full-tree
+        // pass is only cancelled by a real edit to a traced file: untraced files and
+        // save/dirty-flag events (no contentChanges) must not abort the rest of the tree.
+        const cancelledTreeValidation = event.contentChanges.length > 0 && !!this.treeValidationCts && !this.treeValidationCts.token.isCancellationRequested;
+        if (cancelledTreeValidation) {
+            this.treeValidationCts!.cancel();
+        }
+        const activeNowCts = this.inFlightValidationCts.get(docUriStr);
+        const cancelledNowValidation = !!activeNowCts && !activeNowCts.token.isCancellationRequested;
+        if (activeNowCts) {
+            activeNowCts.cancel();
+        }
 
         // Sort traces by offset once; enables early break and single right-side sweep per change
         const tracesArr = Array.from(tracesInFile);
         this.ensureOffsets(document, tracesArr);
         tracesArr.sort((a, b) => (a.rangeOffset?.[0] ?? 0) - (b.rangeOffset?.[0] ?? 0));
 
-        let needsValidation = tracesArr.some(t => t.orphaned);
+        let needsValidation =
+            cancelledNowValidation ||
+            cancelledTreeValidation ||
+            this.pendingValidationDocs.has(docUriStr) ||
+            this.activeQueueDocUri === docUriStr ||
+            tracesArr.some(t => t.orphaned);
         const shiftedTraces = new Set<TracePoint>();
 
         const sortedChanges = [...event.contentChanges].sort(
@@ -1162,9 +1279,8 @@ export class TraceManager implements vscode.Disposable {
                 }
             }
 
-            // Apply delta to all right-of-change traces in a single pass
+            // Apply delta to all right-of-change traces in a single pass (pure right-shifts do not alter trace content)
             if (firstRight < tracesArr.length) {
-                needsValidation = true;
                 for (let i = firstRight; i < tracesArr.length; i++) {
                     const [s, e] = tracesArr[i].rangeOffset!;
                     tracesArr[i].rangeOffset = [s + delta, e + delta];
@@ -1199,22 +1315,26 @@ export class TraceManager implements vscode.Disposable {
 
         if (needsValidation) {
             this.pendingValidationDocs.set(docUriStr, { uri: document.uri, version: document.version });
-
-            if (this.validationDebounceTimer) {
-                clearTimeout(this.validationDebounceTimer);
-            }
-
-            if (this.validationCts) {
-                this.validationCts.cancel();
-                this.validationCts.dispose();
-                this.validationCts = undefined;
-            }
-
-            this.validationDebounceTimer = setTimeout(() => {
-                this.validationCts = new vscode.CancellationTokenSource();
-                this.processValidationQueue(this.validationCts.token);
-            }, 500);
+            this.scheduleValidationTimer();
         }
+    }
+
+    private scheduleValidationTimer(): void {
+        if (this.validationDebounceTimer) {
+            clearTimeout(this.validationDebounceTimer);
+        }
+
+        if (this.validationCts) {
+            this.validationCts.cancel();
+            this.validationCts.dispose();
+            this.validationCts = undefined;
+        }
+
+        this.validationDebounceTimer = setTimeout(() => {
+            this.validationDebounceTimer = undefined;
+            this.validationCts = new vscode.CancellationTokenSource();
+            this.processValidationQueue(this.validationCts.token);
+        }, 500);
     }
 
     private async processValidationQueue(token: vscode.CancellationToken): Promise<void> {
@@ -1231,14 +1351,15 @@ export class TraceManager implements vscode.Disposable {
 
         const startTime = Date.now();
         let stateChanged = false;
+        const fileTextCache = new Map<string, string | null>();
+        const findFilesCache = new Map<string, vscode.Uri[]>();
 
         // Note: this loop mutates the very Map it iterates. The delete below removes
         // the current entry; the conditional set re-adds it only when the budget
-        // tripped mid-document (nextIndex returned). A budget trip also fails the
+        // tripped mid-document (remainingTraces returned). A budget trip also fails the
         // next top-of-loop budget check, so the re-added entry isn't reprocessed in
         // this pass — it's carried over for the setTimeout(0)-scheduled next pass to
-        // resume from nextIndex. (Per spec the iterator would revisit the re-added
-        // key, but the budget break short-circuits before it does any work.)
+        // resume from remainingTraces.
         for (const [uri, docData] of this.pendingValidationDocs) {
             // break, not return: positions already fixed in this pass still get published.
             if (token.isCancellationRequested) break;
@@ -1246,6 +1367,7 @@ export class TraceManager implements vscode.Disposable {
             if (Date.now() - startTime > TraceManager.VALIDATION_BUDGET_MS) {
                 if (this.validationDebounceTimer) { clearTimeout(this.validationDebounceTimer); }
                 this.validationDebounceTimer = setTimeout(() => {
+                    this.validationDebounceTimer = undefined;
                     this.processValidationQueue(token);
                 }, 0);
                 break;
@@ -1256,22 +1378,45 @@ export class TraceManager implements vscode.Disposable {
             const document = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri);
             if (!document || document.version !== docData.version) continue;
 
-            const result = await this.validateDocumentTraces(document, token, startTime, docData.nextIndex ?? 0);
+            this.activeQueueDocUri = uri;
+            let result: { changed: boolean; remainingTraces?: TracePoint[]; stale?: boolean };
+            try {
+                result = await this.validateDocumentTraces(
+                    document,
+                    token,
+                    startTime,
+                    docData.remainingTraces,
+                    fileTextCache,
+                    findFilesCache,
+                );
+            } finally {
+                if (this.activeQueueDocUri === uri) {
+                    this.activeQueueDocUri = undefined;
+                }
+            }
             if (result.changed) {
                 stateChanged = true;
             }
-            if (token.isCancellationRequested) {
-                // Cancelled mid-document (an edit elsewhere restarts the debounce): put it
-                // back, or its remaining traces wait for the next edit or tab switch.
+            if (token.isCancellationRequested || result.stale) {
+                // Cancelled or edited mid-document: put it back for the latest version,
+                // or its remaining traces wait for the next edit or tab switch.
                 if (!this.pendingValidationDocs.has(uri)) {
-                    this.pendingValidationDocs.set(uri, { uri: docData.uri, version: docData.version });
+                    this.pendingValidationDocs.set(uri, { uri: document.uri, version: document.version });
                 }
-                break;
+                if (!token.isCancellationRequested && !this.validationDebounceTimer) {
+                    this.scheduleValidationTimer();
+                }
+                if (token.isCancellationRequested) break;
+                continue;
             }
-            if (result.nextIndex !== undefined) {
-                // Budget tripped mid-document — re-enqueue with the resume position.
+            if (result.remainingTraces?.length) {
+                // Budget tripped mid-document — re-enqueue with the remaining trace snapshot.
                 // The outer budget check above will reschedule the next slice.
-                this.pendingValidationDocs.set(uri, { uri: docData.uri, version: docData.version, nextIndex: result.nextIndex });
+                this.pendingValidationDocs.set(uri, {
+                    uri: docData.uri,
+                    version: docData.version,
+                    remainingTraces: result.remainingTraces,
+                });
             }
         }
 
@@ -1298,24 +1443,24 @@ export class TraceManager implements vscode.Disposable {
         document: vscode.TextDocument,
         token: vscode.CancellationToken,
         startTime: number,
-        startIndex: number = 0,
-    ): Promise<{ changed: boolean; nextIndex?: number }> {
+        remainingTraces?: TracePoint[],
+        fileTextCache: Map<string, string | null> = new Map(),
+        findFilesCache: Map<string, vscode.Uri[]> = new Map(),
+    ): Promise<{ changed: boolean; remainingTraces?: TracePoint[]; stale?: boolean }> {
         let stateChanged = false;
-        const tracesSet = this.traceIndex.get(document.uri.toString());
+        const indexKey = this.fileIndexKey(document.uri.fsPath);
+        const tracesSet = this.traceIndex.get(indexKey);
         if (!tracesSet) return { changed: false };
-        const tracesInFile = Array.from(tracesSet);
+        const tracesInFile = remainingTraces ?? Array.from(tracesSet);
 
         const docLength = document.getText().length;
-        for (let i = startIndex; i < tracesInFile.length; i++) {
+        for (let i = 0; i < tracesInFile.length; i++) {
             const trace = tracesInFile[i];
+            if (remainingTraces && !tracesSet.has(trace)) continue;
             if (token.isCancellationRequested) return { changed: stateChanged };
 
             if (Date.now() - startTime > TraceManager.VALIDATION_BUDGET_MS) {
-                // Hand the resume position back to the caller rather than writing
-                // it into pendingValidationDocs — that map is shared with the
-                // debounced edit path, which could overwrite the index. Each caller
-                // owns where it persists/uses resume state.
-                return { changed: stateChanged, nextIndex: i };
+                return { changed: stateChanged, remainingTraces: tracesInFile.slice(i) };
             }
 
             if (!trace.rangeOffset) continue;
@@ -1341,35 +1486,71 @@ export class TraceManager implements vscode.Disposable {
                 currentContent = document.getText(new vscode.Range(startPos, endPos));
             }
 
-            if (outOfRange || !this.contentMatches(currentContent, trace.content)) {
+            const fuzzyCached = !outOfRange ? this.fuzzyVerifiedCache.get(trace) : undefined;
+            const fuzzyMatches = fuzzyCached !== undefined && currentContent === fuzzyCached.verifiedText;
+            const inPlaceMatches = !outOfRange && (this.contentMatches(currentContent, trace.content) || fuzzyMatches);
+
+            if (fuzzyMatches && fuzzyCached) {
+                fuzzyCached.version = document.version;
+            }
+
+            if (!inPlaceMatches) {
+                this.fuzzyVerifiedCache.delete(trace);
+                const versionBefore = document.version;
                 const estimate = Math.max(0, Math.min(startOffset, docLength));
                 // An orphan re-validates on every edit pause and tab switch; don't read the
                 // whole workspace each time for content that was not there a moment ago.
                 // ponytail: time-based; a file watcher would retry exactly when files change.
                 const missedAt = this.crossFileMisses.get(trace);
                 const crossFile = !(trace.orphaned && missedAt !== undefined && Date.now() - missedAt < TraceManager.CROSS_FILE_RETRY_MS);
-                const recovered = await this.recoverTracePoints(document, trace.content, estimate, document.uri, token, crossFile);
-                if (token.isCancellationRequested) return { changed: stateChanged };
+                const recovered = await this.recoverTracePoints(
+                    document,
+                    trace.content,
+                    estimate,
+                    document.uri,
+                    token,
+                    crossFile,
+                    fileTextCache,
+                    findFilesCache,
+                );
+                if (token.isCancellationRequested || document.version !== versionBefore) {
+                    return { changed: stateChanged, stale: document.version !== versionBefore };
+                }
                 if (!recovered && crossFile) { this.crossFileMisses.set(trace, Date.now()); }
 
                 if (recovered) {
+                    const isCrossFile = recovered.uri.fsPath !== document.uri.fsPath;
+                    let targetDocAdapter: ITraceDocument | undefined;
+                    if (isCrossFile) {
+                        const targetDoc = await this.getDocAdapter(recovered.uri, false);
+                        if (token.isCancellationRequested || document.version !== versionBefore) {
+                            return { changed: stateChanged, stale: document.version !== versionBefore };
+                        }
+                        targetDocAdapter = targetDoc.docAdapter;
+                    }
+                    this.crossFileMisses.delete(trace);
                     trace.rangeOffset = recovered.offset;
-                    if (recovered.uri.fsPath !== document.uri.fsPath) {
+                    let verifiedText = '';
+                    if (isCrossFile) {
                         trace.filePath = recovered.uri.fsPath;
                         // Keep traceIndex in sync with the relocated file, same as
                         // relocateTrace — otherwise the trace stays bucketed under the
                         // old URI and the target file misses it.
-                        this.moveTraceInFileIndex(trace, document.uri.toString(), recovered.uri.toString());
-                        const targetDoc = await this.getDocAdapter(recovered.uri, false);
-                        if (targetDoc.docAdapter) {
-                            const rStart = targetDoc.docAdapter.positionAt(recovered.offset[0]);
-                            const rEnd = targetDoc.docAdapter.positionAt(recovered.offset[1]);
+                        this.moveTraceInFileIndex(trace, indexKey, this.fileIndexKey(recovered.uri.fsPath));
+                        if (targetDocAdapter) {
+                            const rStart = targetDocAdapter.positionAt(recovered.offset[0]);
+                            const rEnd = targetDocAdapter.positionAt(recovered.offset[1]);
                             trace.lineRange = [rStart.line, rEnd.line];
+                            verifiedText = targetDocAdapter.getText(new vscode.Range(rStart, rEnd));
                         }
                     } else {
                         const rStart = document.positionAt(recovered.offset[0]);
                         const rEnd = document.positionAt(recovered.offset[1]);
                         trace.lineRange = [rStart.line, rEnd.line];
+                        verifiedText = document.getText(new vscode.Range(rStart, rEnd));
+                    }
+                    if (verifiedText && !this.contentMatches(verifiedText, trace.content)) {
+                        this.fuzzyVerifiedCache.set(trace, { version: document.version, verifiedText });
                     }
                     if (trace.orphaned) {
                         trace.orphaned = false;
@@ -1398,56 +1579,91 @@ export class TraceManager implements vscode.Disposable {
      * since the debounced queue is only ever populated from live edit events.
      */
     public validateDocumentNow(document: vscode.TextDocument): Promise<void> {
+        const indexKey = this.fileIndexKey(document.uri.fsPath);
+        if (!this.traceIndex.has(indexKey)) return Promise.resolve();
+
         const uriStr = document.uri.toString();
-        if (!this.traceIndex.has(uriStr)) return Promise.resolve();
-
         // Coalesce overlapping calls for the same document (rapid tab switches,
-        // activation racing a tab switch) onto a single in-flight pass.
+        // activation racing a tab switch) onto a single active in-flight pass.
         const existing = this.inFlightValidations.get(uriStr);
-        if (existing) return existing;
+        const existingCts = this.inFlightValidationCts.get(uriStr);
+        if (existing && (!existingCts || !existingCts.token.isCancellationRequested)) {
+            return existing;
+        }
+        if (existing) {
+            return existing.catch(() => {}).then(() => this.validateDocumentNow(document));
+        }
 
-        const run = this.runValidateDocumentNow(document, uriStr)
+        const run = this.runValidateDocumentNow(document, uriStr, indexKey)
             .finally(() => this.inFlightValidations.delete(uriStr));
         this.inFlightValidations.set(uriStr, run);
         return run;
     }
 
-    private async runValidateDocumentNow(document: vscode.TextDocument, uriStr: string): Promise<void> {
-        const tracesArr = Array.from(this.traceIndex.get(uriStr)!);
+    private async runValidateDocumentNow(document: vscode.TextDocument, uriStr: string, indexKey: string): Promise<void> {
+        const tracesSet = this.traceIndex.get(indexKey);
+        if (!tracesSet) return;
+        const tracesArr = Array.from(tracesSet);
         this.ensureOffsets(document, tracesArr);
 
         const cts = new vscode.CancellationTokenSource();
+        this.inFlightValidationCts.set(uriStr, cts);
+        const initialVersion = document.version;
+        const fileTextCache = new Map<string, string | null>();
+        const findFilesCache = new Map<string, vscode.Uri[]>();
+
+        const reenqueueEdited = () => {
+            if ((document as { isClosed?: boolean }).isClosed) return;
+            if (!this.pendingValidationDocs.has(uriStr)) {
+                this.pendingValidationDocs.set(uriStr, { uri: document.uri, version: document.version });
+            }
+            if (!this.validationDebounceTimer) {
+                this.scheduleValidationTimer();
+            }
+        };
+
+        let stateChanged = false;
         try {
-            let stateChanged = false;
-            // Unlike the debounced post-edit queue, this is a one-shot, user-triggered
-            // pass (activation/tab switch) — keep re-running until the doc has no more
-            // pending work instead of leaving the tail end stranded in
-            // pendingValidationDocs with nothing left to drain it.
-            let resumeIndex = 0;
+            let remainingTraces: TracePoint[] | undefined = undefined;
             do {
                 // Clear any debounced entry for this doc so the two paths don't both
                 // drain it; this pass owns validation and runs against the live doc.
                 this.pendingValidationDocs.delete(uriStr);
-                // Fresh startTime each slice guarantees at least one trace is processed
-                // before the budget can trip, so resumeIndex strictly advances.
-                const result = await this.validateDocumentTraces(document, cts.token, Date.now(), resumeIndex);
+                const result = await this.validateDocumentTraces(
+                    document,
+                    cts.token,
+                    Date.now(),
+                    remainingTraces,
+                    fileTextCache,
+                    findFilesCache,
+                );
                 if (result.changed) {
                     stateChanged = true;
                 }
-                // nextIndex undefined means the pass finished the document.
-                if (result.nextIndex === undefined) break;
-                resumeIndex = result.nextIndex;
-                // Yield to the event loop between budget-limited slices so a large
-                // file can't monopolize the extension host during activation.
+                if (result.stale || document.version !== initialVersion || cts.token.isCancellationRequested) {
+                    if (result.stale || document.version !== initialVersion) {
+                        // Document was edited mid-await: discard partial/stale mutations and re-queue for the new version
+                        reenqueueEdited();
+                    }
+                    return;
+                }
+                if (!result.remainingTraces || result.remainingTraces.length === 0) break;
+                remainingTraces = result.remainingTraces;
                 await new Promise<void>(resolve => setTimeout(resolve, 0));
-            } while (!cts.token.isCancellationRequested);
-
+                if (document.version !== initialVersion) {
+                    reenqueueEdited();
+                    return;
+                }
+            } while (!cts.token.isCancellationRequested && document.version === initialVersion);
+        } finally {
+            if (this.inFlightValidationCts.get(uriStr) === cts) {
+                this.inFlightValidationCts.delete(uriStr);
+            }
+            cts.dispose();
             if (stateChanged) {
                 this.persistPositions();
                 this._onDidChangeTraces.fire();
             }
-        } finally {
-            cts.dispose();
         }
     }
 
@@ -1491,7 +1707,9 @@ export class TraceManager implements vscode.Disposable {
         lastKnownStart: number,
         originalUri: vscode.Uri,
         token?: vscode.CancellationToken,
-        crossFile: boolean = true
+        crossFile: boolean = true,
+        fileTextCache?: Map<string, string | null>,
+        findFilesCache?: Map<string, vscode.Uri[]>,
     ): Promise<{ offset: [number, number], uri: vscode.Uri } | null> {
         const fullText = document.getText();
         const cleanContent = storedContent.trim();
@@ -1514,7 +1732,7 @@ export class TraceManager implements vscode.Disposable {
 
         // Level 2: cross-workspace search
         if (!crossFile) return null;
-        return await this.searchAcrossWorkspace(originalUri, cleanContent, token);
+        return await this.searchAcrossWorkspace(originalUri, cleanContent, token, fileTextCache, findFilesCache);
     }
 
     /**
@@ -1697,7 +1915,9 @@ export class TraceManager implements vscode.Disposable {
     private async searchAcrossWorkspace(
         originalUri: vscode.Uri,
         cleanContent: string,
-        token?: vscode.CancellationToken
+        token?: vscode.CancellationToken,
+        fileTextCache?: Map<string, string | null>,
+        findFilesCache?: Map<string, vscode.Uri[]>,
     ): Promise<{ offset: [number, number], uri: vscode.Uri } | null> {
         const fsPath = originalUri.fsPath;
         const extIndex = fsPath.lastIndexOf('.');
@@ -1717,7 +1937,13 @@ export class TraceManager implements vscode.Disposable {
             w => new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
         );
 
-        const allFiles = await vscode.workspace.findFiles(searchPattern, undefined, undefined, token);
+        let allFiles = findFilesCache?.get(searchPattern);
+        if (!allFiles) {
+            allFiles = await vscode.workspace.findFiles(searchPattern, WORKSPACE_SEARCH_EXCLUDE, undefined, token);
+            if (!token?.isCancellationRequested) {
+                findFilesCache?.set(searchPattern, allFiles);
+            }
+        }
 
         // Pre-compute anchors/target tokens once per trace — reused across all candidate files
         const anchorCtx = {
@@ -1737,8 +1963,18 @@ export class TraceManager implements vscode.Disposable {
             // The caller just searched this file's live text; its on-disk copy may be stale.
             if (fileUri.fsPath === fsPath) continue;
             try {
-                const bytes = await vscode.workspace.fs.readFile(fileUri);
-                const text = this.decodeFileContent(fileUri, bytes);
+                let text: string | null | undefined = fileTextCache?.get(fileUri.fsPath);
+                if (text === undefined) {
+                    try {
+                        const bytes = await vscode.workspace.fs.readFile(fileUri);
+                        text = this.decodeFileContent(fileUri, bytes);
+                        fileTextCache?.set(fileUri.fsPath, text);
+                    } catch {
+                        fileTextCache?.set(fileUri.fsPath, null);
+                        continue;
+                    }
+                }
+                if (text === null) continue;
 
                 // Pre-filter: at least 40% of anchor words must be present; short-circuit early,
                 // no full lowercase clone — regex /i avoids the allocation.
@@ -1907,13 +2143,11 @@ export class TraceManager implements vscode.Disposable {
      * Extracts identifiers, keywords, AND numeric literals.
      */
     private tokenize(text: string): Token[] {
-        // "…" and '…' stop at a line end: a window that starts inside a string (or a
-        // stray apostrophe) would otherwise flip string/code for everything after it.
-        const tokenRegex = /(\/\*[\s\S]*?\*\/)|(\/\/[^\r\n]*)|("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`)|([a-zA-Z_$][a-zA-Z0-9_$]*|#\w+|::|->|[*&]|\b\d+\b|[{}()\[\];,.=+\-*/<>!?:|~^%])/g;
+        RE_TOKEN.lastIndex = 0;
         const tokens: Token[] = [];
         let match;
         
-        while ((match = tokenRegex.exec(text)) !== null) {
+        while ((match = RE_TOKEN.exec(text)) !== null) {
             if (match[1] || match[2]) {
                 tokens.push({ text: match[0], offset: match.index, type: 'comment' });
             } else if (match[3]) {
@@ -2130,7 +2364,7 @@ export class TraceManager implements vscode.Disposable {
     }
 
     public getTracesForFile(filePath: string): TracePoint[] {
-        const set = this.traceIndex.get(vscode.Uri.file(filePath).toString());
+        const set = this.traceIndex.get(this.fileIndexKey(filePath));
         return set ? Array.from(set) : [];
     }
 
@@ -2143,6 +2377,7 @@ export class TraceManager implements vscode.Disposable {
                 throw new Error(`Traces would exceed the maximum nesting depth of ${MAX_DEPTH}.`);
             }
 
+            this.cancelTreeValidation();
             const finalTreeName = treeName || `Imported Trace ${new Date().toLocaleString()}`;
             const newTree: TraceTree = {
                 id: crypto.randomUUID(),
@@ -2272,6 +2507,7 @@ export class TraceManager implements vscode.Disposable {
         let currentTrace: (Partial<TracePoint> & { _tempDepth: number }) | null = null;
         let currentContent: string[] = [];
         let capturingContent = false;
+        let codeFenceLen = 0;
         // Verbatim capture of a fenced note body (may contain headings, blank
         // lines, `---`); when set, the note replaces the heading-derived title.
         let capturingNote = false;
@@ -2285,13 +2521,18 @@ export class TraceManager implements vscode.Disposable {
         // Line of an open plain ``` fence inside a loose note (example code):
         // its lines go into the note verbatim, never read as headings.
         let noteFenceAt = 0;
+        let noteFenceLen = 0;
         // The open code block is "?:?": it must carry the code to search for.
         let linesUnknown = false;
 
+        const docAdapterCache = new Map<string, ITraceDocument | undefined>();
+        const fileTextCache = new Map<string, string | null>();
+        const findFilesCache = new Map<string, vscode.Uri[]>();
+
         // "<n>." numbering is optional and dropped; an optional %%Tag%% may come before or after it
         const headerRegex = /^(#+)\s+(?:\d+\.(?:\s+|$))?(?:%%([^%]+)%%\s+)?(?:\d+\.(?:\s+|$))?(.*)/;
-        // lang may be c++, c#, objective-c, …
-        const codeBlockStartRegex = /^```([\w+#.-]*)\s+(\d+|\?):(\d+|\?):(.+)$/;
+        // lang may be c++, c#, objective-c, …; dynamic fence length >= 3 backticks
+        const codeBlockStartRegex = /^(`{3,})([\w+#.-]*)\s+(\d+|\?):(\d+|\?):(.+)$/;
 
         const flushCurrentTrace = async () => {
             if (!currentTrace) return;
@@ -2316,7 +2557,14 @@ export class TraceManager implements vscode.Disposable {
                 currentTrace.lineRange = [0, 0];
             }
 
-            const validated = await this.validateAndRecover(currentTrace as TracePoint);
+            const validated = await this.validateAndRecover(
+                currentTrace as TracePoint,
+                false,
+                undefined,
+                docAdapterCache,
+                fileTextCache,
+                findFilesCache,
+            );
             if (validated) {
                 const trace = validated;
                 while (stack.length > 0 && stack[stack.length - 1].depth >= currentTrace._tempDepth) {
@@ -2339,6 +2587,21 @@ export class TraceManager implements vscode.Disposable {
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
 
+            if (capturingContent) {
+                const closeMatch = line.match(/^(`{3,})\s*$/);
+                if (closeMatch && closeMatch[1].length >= codeFenceLen) {
+                    if (linesUnknown && !currentContent.some(l => l.trim())) {
+                        throw new Error(`Line ${i + 1}: a "?:?" code block must contain the code to find; paste it in or give line numbers.`);
+                    }
+                    await flushCurrentTrace();
+                    codeClosedAt = i + 1;
+                    codeFenceLen = 0;
+                } else {
+                    currentContent.push(line);
+                }
+                continue;
+            }
+
             // Inside a fenced note: collect every line verbatim until the closing
             // fence, so headings / blank lines / `---` are preserved exactly.
             if (capturingNote) {
@@ -2359,70 +2622,66 @@ export class TraceManager implements vscode.Disposable {
                 currentNote = [];
                 continue;
             }
-            if (noteFenceAt || (line.startsWith('```') && currentTrace && !capturingContent && !noteFinalized && !codeClosedAt
-                && !codeBlockStartRegex.test(line) && !/^```\S*\s+\S*:/.test(line))) {
-                if (line.startsWith('```')) { noteFenceAt = noteFenceAt ? 0 : i + 1; }
+            const fenceMatch = line.match(/^(`{3,})/);
+            if (noteFenceAt || (fenceMatch && currentTrace && !capturingContent && !noteFinalized && !codeClosedAt
+                && !codeBlockStartRegex.test(line) && !/^`{3,}\S*\s+\S*:/.test(line))) {
+                if (noteFenceAt) {
+                    const closeNoteMatch = line.match(/^(`{3,})\s*$/);
+                    if (closeNoteMatch && closeNoteMatch[1].length >= noteFenceLen) {
+                        noteFenceAt = 0;
+                        noteFenceLen = 0;
+                    }
+                } else if (fenceMatch) {
+                    noteFenceAt = i + 1;
+                    noteFenceLen = fenceMatch[1].length;
+                }
                 currentTrace!.note += '\n' + line;
                 continue;
             }
 
-            if (!capturingContent && line.trim().startsWith('---')) {
+            if (line.trim().startsWith('---')) {
                 continue;
             }
 
-            if (line.startsWith('```')) {
-                if (!capturingContent) {
-                    const match = line.match(codeBlockStartRegex);
-                    // An info line that tries for "start:end:path" but doesn't parse would
-                    // otherwise land in the note as text; fail loudly instead.
-                    if (!match && /^```\S*\s+\S*:/.test(line)) {
-                        throw new Error(`Line ${i + 1}: bad code block "${line}". Expected "\`\`\`<lang> <startLine>:<endLine>:<path>".`);
+            if (fenceMatch) {
+                const match = line.match(codeBlockStartRegex);
+                // An info line that tries for "start:end:path" but doesn't parse would
+                // otherwise land in the note as text; fail loudly instead.
+                if (!match && /^`{3,}\S*\s+\S*:/.test(line)) {
+                    throw new Error(`Line ${i + 1}: bad code block "${line}". Expected "\`\`\`<lang> <startLine>:<endLine>:<path>".`);
+                }
+                if (match && codeClosedAt) {
+                    throw new Error(`Line ${i + 1}: second code block under one heading (the first closed at line ${codeClosedAt}). A trace holds one code block; put the extra code in a child trace (a deeper heading).`);
+                }
+                if (match && !currentTrace) {
+                    throw new Error(`Line ${i + 1}: code block outside a trace. Each trace starts with a "## " heading ("#" is not a trace).`);
+                }
+                if (match && currentTrace) {
+                    capturingContent = true;
+                    codeFenceLen = match[1].length;
+                    currentTrace.lang = match[2];
+                    linesUnknown = match[3] === '?' || match[4] === '?';
+                    const startLine = linesUnknown ? 0 : parseInt(match[3]) - 1;
+                    const endLine = linesUnknown ? 0 : parseInt(match[4]) - 1;
+                    if (startLine < 0 || endLine < startLine) {
+                        throw new Error(`Line ${i + 1}: bad line range ${match[3]}:${match[4]}; lines are 1-based and start <= end.`);
                     }
-                    if (match && codeClosedAt) {
-                        throw new Error(`Line ${i + 1}: second code block under one heading (the first closed at line ${codeClosedAt}). A trace holds one code block; put the extra code in a child trace (a deeper heading).`);
-                    }
-                    if (match && !currentTrace) {
-                        throw new Error(`Line ${i + 1}: code block outside a trace. Each trace starts with a "## " heading ("#" is not a trace).`);
-                    }
-                    if (match && currentTrace) {
-                        capturingContent = true;
-                        currentTrace.lang = match[1];
-                        linesUnknown = match[2] === '?' || match[3] === '?';
-                        const startLine = linesUnknown ? 0 : parseInt(match[2]) - 1;
-                        const endLine = linesUnknown ? 0 : parseInt(match[3]) - 1;
-                        if (startLine < 0 || endLine < startLine) {
-                            throw new Error(`Line ${i + 1}: bad line range ${match[2]}:${match[3]}; lines are 1-based and start <= end.`);
-                        }
-                        const filePath = match[4].trim();
-                        if (path.isAbsolute(filePath)) {
-                            currentTrace.filePath = filePath;
+                    const filePath = match[5].trim();
+                    if (path.isAbsolute(filePath)) {
+                        currentTrace.filePath = filePath;
+                    } else {
+                        // Multi-root: the folder that has the file, else the first one.
+                        const folders = vscode.workspace.workspaceFolders ?? [];
+                        const workspaceFolder = folders.find(f => fs.existsSync(path.join(f.uri.fsPath, filePath))) ?? folders[0];
+                        if (workspaceFolder) {
+                            currentTrace.filePath = vscode.Uri.joinPath(workspaceFolder.uri, filePath).fsPath;
                         } else {
-                            // Multi-root: the folder that has the file, else the first one.
-                            const folders = vscode.workspace.workspaceFolders ?? [];
-                            const workspaceFolder = folders.find(f => fs.existsSync(path.join(f.uri.fsPath, filePath))) ?? folders[0];
-                            if (workspaceFolder) {
-                                currentTrace.filePath = vscode.Uri.joinPath(workspaceFolder.uri, filePath).fsPath;
-                            } else {
-                                currentTrace.filePath = filePath;
-                            }
+                            currentTrace.filePath = filePath;
                         }
-                        currentTrace.lineRange = [startLine, endLine];
-                        continue;
                     }
-                } else {
-                    // Ending code block
-                    if (linesUnknown && !currentContent.some(l => l.trim())) {
-                        throw new Error(`Line ${i + 1}: a "?:?" code block must contain the code to find; paste it in or give line numbers.`);
-                    }
-                    await flushCurrentTrace();
-                    codeClosedAt = i + 1;
+                    currentTrace.lineRange = [startLine, endLine];
                     continue;
                 }
-            }
-
-            if (capturingContent) {
-                currentContent.push(line);
-                continue;
             }
 
             const headerMatch = line.match(headerRegex);
@@ -2490,9 +2749,18 @@ export class TraceManager implements vscode.Disposable {
         }
     }
 
-    private async getDocAdapter(uri: vscode.Uri, background: boolean): Promise<{ docAdapter: ITraceDocument | undefined, newlyOpened: boolean }> {
+    private async getDocAdapter(
+        uri: vscode.Uri,
+        background: boolean,
+        docAdapterCache?: Map<string, ITraceDocument | undefined>,
+    ): Promise<{ docAdapter: ITraceDocument | undefined, newlyOpened: boolean }> {
+        const cacheKey = this.fileIndexKey(uri.fsPath);
         let docAdapter: ITraceDocument | undefined = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
         let newlyOpened = false;
+
+        if (!docAdapter && docAdapterCache?.has(cacheKey)) {
+            return { docAdapter: docAdapterCache.get(cacheKey), newlyOpened: false };
+        }
         
         if (!docAdapter) {
             if (!background) {
@@ -2514,6 +2782,7 @@ export class TraceManager implements vscode.Disposable {
                             docAdapter = await vscode.workspace.openTextDocument(uri);
                             newlyOpened = true;
                         } catch (e) {
+                            docAdapterCache?.set(cacheKey, undefined);
                             return { docAdapter: undefined, newlyOpened };
                         }
                     }
@@ -2560,15 +2829,27 @@ export class TraceManager implements vscode.Disposable {
                         };
                     }
                 } catch (e) {
+                    docAdapterCache?.set(cacheKey, undefined);
                     return { docAdapter: undefined, newlyOpened };
                 }
             }
         }
-        
+
+        if (docAdapter) {
+            docAdapterCache?.set(cacheKey, docAdapter);
+        }
         return { docAdapter, newlyOpened };
     }
 
-    private async validateAndRecover(trace: TracePoint, background: boolean = false, token?: vscode.CancellationToken): Promise<TracePoint | null> {
+    private async validateAndRecover(
+        trace: TracePoint,
+        background: boolean = false,
+        token?: vscode.CancellationToken,
+        docAdapterCache?: Map<string, ITraceDocument | undefined>,
+        fileTextCache?: Map<string, string | null>,
+        findFilesCache?: Map<string, vscode.Uri[]>,
+        bypassCrossFileCache: boolean = false,
+    ): Promise<TracePoint | null> {
         try {
             if (!trace.filePath) {
                 // It's an empty trace/note, so it inherently doesn't have a file. It is not orphaned.
@@ -2576,18 +2857,24 @@ export class TraceManager implements vscode.Disposable {
                 return trace;
             }
 
-            try {
-                await vscode.workspace.fs.stat(vscode.Uri.file(trace.filePath));
-            } catch {
-                console.warn('Trace validation skipped missing file:', trace.filePath);
-                trace.orphaned = true;
-                if (!trace.rangeOffset) { trace.rangeOffset = [0, 0]; }
-                return trace;
-            }
-
-
             const uri = vscode.Uri.file(trace.filePath);
-            const res = await this.getDocAdapter(uri, background);
+            const cacheKey = this.fileIndexKey(trace.filePath);
+            if (!docAdapterCache?.has(cacheKey)) {
+                try {
+                    await vscode.workspace.fs.stat(uri);
+                } catch {
+                    if (token?.isCancellationRequested) { return trace; }
+                    console.warn('Trace validation skipped missing file:', trace.filePath);
+                    docAdapterCache?.set(cacheKey, undefined);
+                    trace.orphaned = true;
+                    if (!trace.rangeOffset) { trace.rangeOffset = [0, 0]; }
+                    return trace;
+                }
+            }
+            if (token?.isCancellationRequested) { return trace; }
+
+            const res = await this.getDocAdapter(uri, background, docAdapterCache);
+            if (token?.isCancellationRequested) { return trace; }
             const docAdapter = res.docAdapter;
             const newlyOpened = res.newlyOpened;
             
@@ -2597,9 +2884,15 @@ export class TraceManager implements vscode.Disposable {
                 return trace;
             }
 
+            const versionBefore = (docAdapter as { version?: number }).version;
+            const isCancelledOrStale = () =>
+                !!token?.isCancellationRequested ||
+                (background && versionBefore !== undefined && (docAdapter as { version?: number }).version !== versionBefore);
+
             if (newlyOpened) {
                 await new Promise(resolve => setTimeout(resolve, 0));
             }
+            if (isCancelledOrStale()) { return trace; }
 
             if (trace.lineRange) {
                 const [startLine, endLine] = trace.lineRange;
@@ -2622,6 +2915,24 @@ export class TraceManager implements vscode.Disposable {
                 }
             }
 
+            // Check fuzzy-verified cache at rangeOffset when lineRange/contentMatches missed
+            const fuzzyCached = this.fuzzyVerifiedCache.get(trace);
+            if (fuzzyCached && trace.rangeOffset && trace.rangeOffset.length === 2) {
+                const docLen = docAdapter.getText().length;
+                const [sOff, eOff] = trace.rangeOffset;
+                if (sOff >= 0 && eOff <= docLen) {
+                    const rStart = docAdapter.positionAt(sOff);
+                    const rEnd = docAdapter.positionAt(eOff);
+                    const liveSlice = docAdapter.getText(new vscode.Range(rStart, rEnd));
+                    if (liveSlice === fuzzyCached.verifiedText) {
+                        trace.lineRange = [rStart.line, rEnd.line];
+                        trace.orphaned = false;
+                        return trace;
+                    }
+                }
+                this.fuzzyVerifiedCache.delete(trace);
+            }
+
             if (!trace.content.trim()) {
                 trace.orphaned = true;
                 if (!trace.rangeOffset) { trace.rangeOffset = [0, 0]; }
@@ -2633,29 +2944,48 @@ export class TraceManager implements vscode.Disposable {
                 estimatedOffset = docAdapter.offsetAt(new vscode.Position(trace.lineRange[0], 0));
             }
 
-            const recoveredResult = await this.recoverTracePoints(docAdapter, trace.content, estimatedOffset, uri, token);
+            const missedAt = this.crossFileMisses.get(trace);
+            const crossFile = bypassCrossFileCache || !(trace.orphaned && missedAt !== undefined && Date.now() - missedAt < TraceManager.CROSS_FILE_RETRY_MS);
+            const recoveredResult = await this.recoverTracePoints(
+                docAdapter,
+                trace.content,
+                estimatedOffset,
+                uri,
+                token,
+                crossFile,
+                fileTextCache,
+                findFilesCache,
+            );
+            if (isCancelledOrStale()) { return trace; }
+            if (!recoveredResult && crossFile) { this.crossFileMisses.set(trace, Date.now()); }
+
             if (recoveredResult) {
                 const { offset: recoveredOffset, uri: newUri } = recoveredResult;
-                
+                let targetDocAdapter = docAdapter;
+                if (newUri.fsPath !== uri.fsPath) {
+                    const res = await this.getDocAdapter(newUri, background, docAdapterCache);
+                    if (isCancelledOrStale()) { return trace; }
+                    if (res.docAdapter) {
+                        targetDocAdapter = res.docAdapter;
+                    }
+                }
+
+                this.crossFileMisses.delete(trace);
                 if (newUri.fsPath !== uri.fsPath) {
                     trace.filePath = newUri.fsPath;
                     console.log(`Trace point migrated to new file: ${newUri.fsPath}`);
                 }
 
                 trace.rangeOffset = recoveredOffset;
-                
-                let targetDocAdapter = docAdapter;
-                if (newUri.fsPath !== uri.fsPath) {
-                    const res = await this.getDocAdapter(newUri, background);
-                    if (res.docAdapter) {
-                        targetDocAdapter = res.docAdapter;
-                    }
-                }
 
                 const rStart = targetDocAdapter.positionAt(recoveredOffset[0]);
                 const rEnd = targetDocAdapter.positionAt(recoveredOffset[1]);
                 
                 trace.lineRange = [rStart.line, rEnd.line];
+                const verifiedText = targetDocAdapter.getText(new vscode.Range(rStart, rEnd));
+                if (verifiedText && !this.contentMatches(verifiedText, trace.content)) {
+                    this.fuzzyVerifiedCache.set(trace, { version: (targetDocAdapter as { version?: number }).version ?? 0, verifiedText });
+                }
                 trace.orphaned = false;
                 return trace;
             } else {

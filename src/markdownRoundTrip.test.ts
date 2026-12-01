@@ -1,4 +1,9 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as fsp from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
 
 // --- MOCK VSCODE ---
 // Minimal surface needed to construct TraceManager and run generateMarkdown /
@@ -18,6 +23,7 @@ vi.mock('vscode', () => {
             getConfiguration: () => ({ get: () => 'utf8' }),
             onDidCloseTextDocument: () => ({ dispose() {} }),
             onDidChangeTextDocument: () => ({ dispose() {} }),
+            createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, dispose() {} }),
             textDocuments: [],
             findFiles: async () => [],
             fs: {
@@ -30,7 +36,9 @@ vi.mock('vscode', () => {
             createOutputChannel: () => ({ appendLine() {}, info() {}, warn() {}, error() {}, show() {} }),
             showErrorMessage: () => {},
         },
-        EventEmitter: class { event = () => ({ dispose() {} }); fire() {} },
+        RelativePattern: class { constructor(public base: any, public pattern: string) {} },
+        FileType: { File: 1, Directory: 2 },
+        EventEmitter: class { event = () => ({ dispose() {} }); fire() {}; dispose() {} },
         Range: class { constructor(public start: any, public end: any) {} },
         Position: class { constructor(public line: number, public character: number) {} },
         CancellationTokenSource: class { token = { isCancellationRequested: false }; cancel() {} dispose() {} },
@@ -39,7 +47,7 @@ vi.mock('vscode', () => {
 
 import { generateMarkdown } from './exporter';
 import { TraceManager } from './traceManager';
-import { NOTE_BLOCK_START, NOTE_BLOCK_END, type TracePoint } from './types';
+import { NOTE_BLOCK_START, NOTE_BLOCK_END, HIGHLIGHT_TO_TAG, MAX_DEPTH, type HighlightColor, type TracePoint } from './types';
 
 function makeTrace(partial: Partial<TracePoint>): TracePoint {
     return {
@@ -210,5 +218,314 @@ describe('markdown note round-trip (method A)', () => {
         await expect(parse(['## 1. T', '```ts 30:12:src/a.ts', '```'].join('\n'))).rejects.toThrow(/Line 2: bad line range/);
         await expect(parse(['## 1. T', '```ts ?:?:src/a.ts', '```'].join('\n'))).rejects.toThrow(/Line 3: a "\?:\?" code block/);
         await expect(parse('# Title only')).rejects.toThrow(/No traces found/);
+    });
+});
+
+describe('markdown lossless round-trip with real validateAndRecover', () => {
+    let tmp: string;
+    let wsRoot: string;
+    let managers: TraceManager[] = [];
+    let savedWorkspace: {
+        workspaceFolders: any;
+        asRelativePath: any;
+        openTextDocument: any;
+        fs: any;
+    };
+    let savedShowWarningMessage: any;
+
+    function makeRealDoc(filePath: string, text: string) {
+        const lineStarts = [0];
+        for (let i = 0; i < text.length; i++) {
+            if (text[i] === '\n') { lineStarts.push(i + 1); }
+        }
+        const positionAt = (offset: number) => {
+            let line = 0;
+            while (line + 1 < lineStarts.length && lineStarts[line + 1] <= offset) { line++; }
+            return new (vscode.Position as any)(line, offset - lineStarts[line]);
+        };
+        const offsetAt = (p: { line: number; character: number }) => lineStarts[p.line] + p.character;
+        return {
+            uri: vscode.Uri.file(filePath),
+            version: 1,
+            languageId: 'typescript',
+            lineCount: lineStarts.length,
+            getText: (r?: { start: any; end: any }) => r ? text.slice(offsetAt(r.start), offsetAt(r.end)) : text,
+            positionAt,
+            offsetAt,
+            lineAt: (line: number) => {
+                const end = (lineStarts[line + 1] ?? text.length + 1) - 1;
+                return { text: text.slice(lineStarts[line], end), range: { end: positionAt(end) } };
+            },
+        } as any;
+    }
+
+    async function makeRealManager(): Promise<TraceManager> {
+        const state = new Map<string, unknown>();
+        const ctx = {
+            subscriptions: [],
+            globalStorageUri: vscode.Uri.file(path.join(tmp, 'global')),
+            storageUri: vscode.Uri.file(path.join(tmp, 'ws-storage')),
+            workspaceState: {
+                get: (k: string) => state.get(k),
+                update: async (k: string, v: unknown) => { state.set(k, v); },
+            },
+            globalState: { get: () => ({}), update: async () => {} },
+        } as any;
+        const m = new TraceManager(ctx);
+        managers.push(m);
+        await m.ensureReady();
+        return m;
+    }
+
+    beforeEach(() => {
+        tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tracenotes-md-real-'));
+        wsRoot = path.join(tmp, 'ws');
+        fs.mkdirSync(wsRoot, { recursive: true });
+
+        const ws = vscode.workspace as any;
+        savedWorkspace = {
+            workspaceFolders: ws.workspaceFolders,
+            asRelativePath: ws.asRelativePath,
+            openTextDocument: ws.openTextDocument,
+            fs: { ...ws.fs },
+        };
+        savedShowWarningMessage = (vscode.window as any).showWarningMessage;
+
+        ws.workspaceFolders = [{ uri: vscode.Uri.file(wsRoot), name: 'ws' }];
+        ws.asRelativePath = (p: string | { fsPath: string }) => {
+            const fp = typeof p === 'string' ? p : p.fsPath;
+            return fp ? path.relative(wsRoot, fp) : '';
+        };
+        ws.openTextDocument = async (uriOrPath: any) => {
+            const fp = typeof uriOrPath === 'string' ? uriOrPath : uriOrPath.fsPath;
+            const text = await fsp.readFile(fp, 'utf8');
+            return makeRealDoc(fp, text);
+        };
+        ws.fs.stat = async (u: any) => {
+            const s = await fsp.stat(u.fsPath);
+            return { type: s.isDirectory() ? 2 : 1 };
+        };
+        ws.fs.readFile = async (u: any) => new Uint8Array(await fsp.readFile(u.fsPath));
+        ws.fs.writeFile = async (u: any, data: Uint8Array) => fsp.writeFile(u.fsPath, data);
+        ws.fs.createDirectory = async (u: any) => { await fsp.mkdir(u.fsPath, { recursive: true }); };
+        ws.fs.copy = async (a: any, b: any) => fsp.copyFile(a.fsPath, b.fsPath);
+        ws.fs.rename = async (a: any, b: any) => fsp.rename(a.fsPath, b.fsPath);
+        ws.fs.delete = async (u: any) => fsp.rm(u.fsPath, { force: true });
+        (vscode.window as any).showWarningMessage = () => {};
+    });
+
+    afterEach(() => {
+        managers.forEach(m => m.dispose());
+        managers = [];
+        const ws = vscode.workspace as any;
+        ws.workspaceFolders = savedWorkspace.workspaceFolders;
+        ws.asRelativePath = savedWorkspace.asRelativePath;
+        ws.openTextDocument = savedWorkspace.openTextDocument;
+        Object.assign(ws.fs, savedWorkspace.fs);
+        (vscode.window as any).showWarningMessage = savedShowWarningMessage;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('round-trips all 8 HighlightColors exhaustively via HIGHLIGHT_TO_TAG', async () => {
+        const colors = Object.keys(HIGHLIGHT_TO_TAG) as HighlightColor[];
+        expect(colors).toHaveLength(8);
+
+        const traces = colors.map(color => makeTrace({
+            note: `Note for ${color}`,
+            highlight: color,
+        }));
+        const md = generateMarkdown(traces);
+
+        const m = await makeRealManager();
+        await m.importTraceTree(md, 'All Colors');
+        const imported = m.getAll();
+        expect(imported).toHaveLength(8);
+        colors.forEach((color, idx) => {
+            expect(imported[idx].highlight).toBe(color);
+            expect(imported[idx].note).toBe(`Note for ${color}`);
+            expect(imported[idx].orphaned).toBe(false);
+        });
+    });
+
+    it(`round-trips a ${MAX_DEPTH}-level deep tree (headings ## through ###########) losslessly`, async () => {
+        let leaf: TracePoint = makeTrace({ note: `Level ${MAX_DEPTH - 1}` });
+        for (let depth = MAX_DEPTH - 2; depth >= 0; depth--) {
+            leaf = makeTrace({
+                note: `Level ${depth}`,
+                highlight: depth % 2 === 0 ? 'blue' : 'green',
+                children: [leaf],
+            });
+        }
+
+        const md = generateMarkdown([leaf]);
+        for (let depth = 0; depth < MAX_DEPTH; depth++) {
+            expect(md).toContain(`${'#'.repeat(depth + 2)} 1.`);
+        }
+
+        const m = await makeRealManager();
+        await m.importTraceTree(md, 'Deep 10');
+
+        let cursor: TracePoint[] = m.getAll();
+        for (let depth = 0; depth < MAX_DEPTH; depth++) {
+            expect(cursor).toHaveLength(1);
+            expect(cursor[0].note).toBe(`Level ${depth}`);
+            expect(cursor[0].orphaned).toBe(false);
+            cursor = cursor[0].children ?? [];
+        }
+        expect(cursor).toHaveLength(0);
+    });
+
+    it('round-trips real disk file traces, empty note, orphaned trace, and file-less note via importTraceTree', async () => {
+        const srcDir = path.join(wsRoot, 'src');
+        fs.mkdirSync(srcDir, { recursive: true });
+        const realFile = path.join(srcDir, 'example.ts');
+        const fileText = [
+            "const header = 'init';",
+            'export function greet(name: string): string {',
+            '    return `Hello, ${name}!`;',
+            '}',
+            "const footer = 'done';",
+        ].join('\n');
+        fs.writeFileSync(realFile, fileText, 'utf8');
+
+        const snippet = [
+            'export function greet(name: string): string {',
+            '    return `Hello, ${name}!`;',
+            '}',
+        ].join('\n');
+        const snippetStart = fileText.indexOf(snippet);
+        const snippetEnd = snippetStart + snippet.length;
+
+        const tReal = makeTrace({
+            filePath: realFile,
+            rangeOffset: [snippetStart, snippetEnd],
+            lineRange: [1, 3],
+            content: snippet,
+            lang: 'typescript',
+            note: 'Greeting helper',
+            highlight: 'green',
+        });
+
+        const headerCode = "const header = 'init';";
+        const tEmptyNote = makeTrace({
+            filePath: realFile,
+            rangeOffset: [0, headerCode.length],
+            lineRange: [0, 0],
+            content: headerCode,
+            lang: 'typescript',
+            note: '',
+        });
+
+        const missingFile = path.join(srcDir, 'deleted.ts');
+        const tOrphaned = makeTrace({
+            filePath: missingFile,
+            rangeOffset: [0, 21],
+            lineRange: [4, 4],
+            content: 'function removed() {}',
+            lang: 'typescript',
+            note: 'Was removed',
+            orphaned: true,
+        });
+
+        const tFileLess = makeTrace({
+            filePath: '',
+            rangeOffset: [0, 0],
+            lineRange: [0, 0],
+            content: '',
+            lang: 'plaintext',
+            note: 'Architectural note\n\n## Subheading inside note',
+        });
+
+        const md = generateMarkdown([tReal, tEmptyNote, tOrphaned, tFileLess]);
+
+        const m = await makeRealManager();
+        await m.importTraceTree(md, 'Real Disk Round-Trip');
+        const imported = m.getAll();
+        expect(imported).toHaveLength(4);
+
+        expect(imported[0]).toMatchObject({
+            filePath: realFile,
+            lineRange: [1, 3],
+            rangeOffset: [snippetStart, snippetEnd],
+            content: snippet,
+            lang: 'typescript',
+            note: 'Greeting helper',
+            highlight: 'green',
+            orphaned: false,
+        });
+
+        expect(imported[1]).toMatchObject({
+            filePath: realFile,
+            lineRange: [0, 0],
+            rangeOffset: [0, headerCode.length],
+            content: headerCode,
+            lang: 'typescript',
+            note: '',
+            orphaned: false,
+        });
+
+        expect(imported[2]).toMatchObject({
+            filePath: missingFile,
+            content: 'function removed() {}',
+            lang: 'typescript',
+            note: 'Was removed',
+            orphaned: true,
+        });
+
+        expect(imported[3]).toMatchObject({
+            filePath: '',
+            lineRange: [0, 0],
+            content: '',
+            lang: 'plaintext',
+            note: 'Architectural note\n\n## Subheading inside note',
+            orphaned: false,
+        });
+    });
+
+    it('round-trips code content containing triple and quadruple backtick fences', async () => {
+        const content = [
+            'const md = [',
+            '```ts',
+            'const x = 1;',
+            '```',
+            '````md',
+            'nested',
+            '````',
+            '];',
+        ].join('\n');
+        const trace = makeTrace({
+            filePath: path.join(wsRoot, 'src', 'fences.ts'),
+            lineRange: [0, 7],
+            content,
+            lang: 'typescript',
+            note: 'Fence snippet',
+        });
+
+        const md = generateMarkdown([trace]);
+        expect(md).toContain('`````typescript');
+        const parsed = await parse(md);
+        expect(parsed).toHaveLength(1);
+        expect(parsed[0].content).toBe(content);
+        expect(parsed[0].note).toBe('Fence snippet');
+    });
+
+    it('preserves filePath and lineRange when trace content is whitespace-only', async () => {
+        const filePath = path.join(wsRoot, 'src', 'blank.ts');
+        const trace = makeTrace({
+            filePath,
+            lineRange: [4, 5],
+            rangeOffset: [10, 14],
+            content: '    ',
+            lang: 'typescript',
+            note: 'Blank line marker',
+        });
+
+        const md = generateMarkdown([trace]);
+        const parsed = await parse(md);
+        expect(parsed).toHaveLength(1);
+        expect(parsed[0].filePath).toBe(filePath);
+        expect(parsed[0].lineRange).toEqual([4, 5]);
+        expect(parsed[0].lang).toBe('typescript');
+        expect(parsed[0].content).toBe('    ');
     });
 });

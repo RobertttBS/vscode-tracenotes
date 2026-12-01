@@ -70,17 +70,18 @@ function calculatetotal() { return 0; }
     },
     Range: class Range { constructor(public start: any, public end: any) {} },
     Position: class Position { constructor(public line: number, public character: number) {} },
-    EventEmitter: class EventEmitter { fire() {} event = () => {} },
+    EventEmitter: class EventEmitter { fire() {} event = () => {}; dispose() {} },
     window: {
         createOutputChannel: () => ({ 
             appendLine: () => {},
             warn: () => {},
             error: () => {},
-            info: () => {}
+            info: () => {},
+            dispose: () => {},
         }),
         showErrorMessage: () => {}
     },
-    CancellationTokenSource: class { token = { isCancellationRequested: false }; cancel() {}; dispose() {} }
+    CancellationTokenSource: class { token = { isCancellationRequested: false }; cancel() { this.token.isCancellationRequested = true; }; dispose() {} }
 }));
 
 vi.mock('vscode', () => mockVscode);
@@ -1148,6 +1149,690 @@ function runTests() {
         const exactPreferred = Math.floor((exactFirst + exactSecond) / 2);
         const exactRes = await recoverTracePoints(exactDoc, stored, exactPreferred, uri);
         assert.strictEqual(exactRes, null, "exact-duplicate tie should also orphan via Tier A");
+    });
+
+    // ===== R1 SAFETY-NET: END-TO-END 4-STAGE PIPELINE & EDIT TRACKING =====
+
+    test("validateDocumentNow: Stage 0 in-place exact match updates stale lineRange without calling recoverTracePoints", async () => {
+        const p = '/workspace/src/stage0.ts';
+        const prefix = '// line 0\n// line 1\n';
+        const snippet = 'function stageZero() { return 100; }';
+        const doc = makeDoc(prefix + snippet + '\n// tail', p);
+        const uriStr = doc.uri.toString();
+        const start = prefix.length;
+        const trace = makeTrace({
+            id: 's0',
+            filePath: p,
+            content: snippet,
+            rangeOffset: [start, start + snippet.length],
+            lineRange: [99, 99],
+            orphaned: true,
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const recoverSpy = vi.spyOn(manager as any, 'recoverTracePoints');
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.strictEqual(recoverSpy.mock.calls.length, 0, "Stage 0 in-place match must not invoke recoverTracePoints");
+            assert.strictEqual(trace.orphaned, false, "Stage 0 match should clear orphaned flag");
+            assert.deepStrictEqual(trace.rangeOffset, [start, start + snippet.length]);
+            assert.deepStrictEqual(trace.lineRange, [2, 2]);
+        } finally {
+            recoverSpy.mockRestore();
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("validateDocumentNow: Tier A proximity exact recovers shifted verbatim code without cross-file search", async () => {
+        const p = '/workspace/src/tierA.ts';
+        const snippet = 'function tierAExact() { return 200; }';
+        const shifted = '// header\n'.repeat(30) + snippet + '\n// footer';
+        const doc = makeDoc(shifted, p);
+        const uriStr = doc.uri.toString();
+        const expectedStart = shifted.indexOf(snippet);
+        const trace = makeTrace({
+            id: 'tA',
+            filePath: p,
+            content: snippet,
+            rangeOffset: [0, snippet.length],
+            lineRange: [0, 0],
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const crossFileSpy = vi.spyOn(manager as any, 'searchAcrossWorkspace');
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.strictEqual(crossFileSpy.mock.calls.length, 0, "Tier A same-file hit must not trigger Level 2 cross-file search");
+            assert.ok(!trace.orphaned);
+            assert.deepStrictEqual(trace.rangeOffset, [expectedStart, expectedStart + snippet.length]);
+            assert.deepStrictEqual(trace.lineRange, [30, 30]);
+        } finally {
+            crossFileSpy.mockRestore();
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("validateDocumentNow: Tier B normalized match recovers across whitespace, digit, and zero-width edits", async () => {
+        const p = '/workspace/src/tierB.ts';
+        const stored = 'const   item = table[12345];';
+        const actual = 'const item = table[9\u200B];';
+        const shifted = '// pad line\n'.repeat(15) + actual + '\n// end';
+        const doc = makeDoc(shifted, p);
+        const uriStr = doc.uri.toString();
+        const expectedStart = shifted.indexOf(actual);
+        const trace = makeTrace({
+            id: 'tB',
+            filePath: p,
+            content: stored,
+            rangeOffset: [0, stored.length],
+            lineRange: [0, 0],
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const crossFileSpy = vi.spyOn(manager as any, 'searchAcrossWorkspace');
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.strictEqual(crossFileSpy.mock.calls.length, 0, "Tier B same-file hit must not trigger Level 2 cross-file search");
+            assert.ok(!trace.orphaned);
+            assert.deepStrictEqual(trace.rangeOffset, [expectedStart, expectedStart + actual.length]);
+            assert.deepStrictEqual(trace.lineRange, [15, 15]);
+        } finally {
+            crossFileSpy.mockRestore();
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("validateDocumentNow: Tier C fuzzy anchor-then-Sellers recovers heavily mutated block in same file", async () => {
+        const p = '/workspace/src/tierC.ts';
+        const stored = [
+            'function computePipelineScore(records) {',
+            '    let totalScore = 0;',
+            '    for (const entry of records) {',
+            '        totalScore += entry.weight * entry.factor;',
+            '    }',
+            '    return totalScore;',
+            '}',
+        ].join('\n');
+        const mutated = [
+            'function computePipelineScore(records) {',
+            '    // adjusted calculation',
+            '    let sumScore = 0;',
+            '    for (const entry of records) {',
+            '        sumScore += entry.weight * entry.factor;',
+            '    }',
+            '    return sumScore;',
+            '}',
+        ].join('\n');
+        const shifted = '// filler\n'.repeat(25) + mutated + '\n// tail';
+        const doc = makeDoc(shifted, p);
+        const uriStr = doc.uri.toString();
+        const expectedStart = shifted.indexOf('function computePipelineScore');
+        const trace = makeTrace({
+            id: 'tC',
+            filePath: p,
+            content: stored,
+            rangeOffset: [0, stored.length],
+            lineRange: [0, 6],
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const crossFileSpy = vi.spyOn(manager as any, 'searchAcrossWorkspace');
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.strictEqual(crossFileSpy.mock.calls.length, 0, "Tier C same-file hit must not trigger Level 2 cross-file search");
+            assert.ok(!trace.orphaned);
+            assert.strictEqual(trace.rangeOffset[0], expectedStart);
+            assert.ok(trace.rangeOffset[1] > expectedStart);
+            assert.deepStrictEqual(trace.lineRange, [25, 32]);
+        } finally {
+            crossFileSpy.mockRestore();
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("validateDocumentNow: Level 2 cross-file search relocates trace when same-file tiers miss", async () => {
+        const oldPath = '/workspace/src/file.ts';
+        const otherPath = '/workspace/src/otherFile.ts';
+        const otherContent = `\n// Some other file\nfunction testFunc() {\n    console.log("hello");\n}\nfunction calculatetotal() { return 0; }\n`;
+        const doc = makeDoc('// original function removed\nconst unrelated = 1;\n', oldPath);
+        const oldUriStr = doc.uri.toString();
+        const otherUriStr = mockVscode.Uri.file(otherPath).toString();
+        const stored = 'function testFunc() {\n    console.log("hello");\n}';
+        const expectedStart = otherContent.indexOf(stored);
+        const trace = makeTrace({
+            id: 'lvl2',
+            filePath: oldPath,
+            content: stored,
+            rangeOffset: [0, stored.length],
+            lineRange: [0, 2],
+        });
+        (manager as any).traceIndex.set(oldUriStr, new Set([trace]));
+        const origOpen = mockVscode.workspace.openTextDocument;
+        mockVscode.workspace.openTextDocument = async (uri: any) => {
+            if (uri.fsPath === otherPath) { return makeDoc(otherContent, otherPath); }
+            throw new Error('not found');
+        };
+
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.ok(!trace.orphaned);
+            assert.strictEqual(trace.filePath, otherPath);
+            assert.deepStrictEqual(trace.rangeOffset, [expectedStart, expectedStart + stored.length]);
+            assert.strictEqual((manager as any).traceIndex.has(oldUriStr), false);
+            assert.ok(manager.getTracesForFile(otherPath).includes(trace));
+            assert.deepStrictEqual(trace.lineRange, [2, 4]);
+        } finally {
+            mockVscode.workspace.openTextDocument = origOpen;
+            (manager as any).traceIndex.delete(oldUriStr);
+            (manager as any).traceIndex.delete(otherUriStr);
+        }
+    });
+
+    test("handleTextDocumentChange: edits strictly below all traces do not invalidate or shift trace offsets", async () => {
+        const p = '/workspace/src/editBelow.ts';
+        const initial = 'const first = 1;\nconst second = 2;\n// tail\n';
+        const after = initial + 'const addedBelow = 3;\nconst moreBelow = 4;\n';
+        const docAfter = makeDoc(after, p);
+        docAfter.version = 2;
+        const uriStr = docAfter.uri.toString();
+
+        const t1 = makeTrace({
+            id: 'eb1',
+            filePath: p,
+            content: 'const first = 1;',
+            rangeOffset: [0, 16],
+            lineRange: [0, 0],
+            orphaned: false,
+        });
+        const t2 = makeTrace({
+            id: 'eb2',
+            filePath: p,
+            content: 'const second = 2;',
+            rangeOffset: [17, 34],
+            lineRange: [1, 1],
+            orphaned: false,
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([t1, t2]));
+
+        try {
+            manager.handleTextDocumentChange({
+                document: docAfter,
+                contentChanges: [
+                    { rangeOffset: initial.length, rangeLength: 0, text: 'const addedBelow = 3;\nconst moreBelow = 4;\n' },
+                ],
+            } as any);
+
+            assert.deepStrictEqual(t1.rangeOffset, [0, 16]);
+            assert.deepStrictEqual(t1.lineRange, [0, 0]);
+            assert.strictEqual(t1.orphaned, false);
+            assert.deepStrictEqual(t2.rangeOffset, [17, 34]);
+            assert.deepStrictEqual(t2.lineRange, [1, 1]);
+            assert.strictEqual(t2.orphaned, false);
+            assert.strictEqual((manager as any).pendingValidationDocs.has(uriStr), false, "Edit strictly below all traces should not queue validation");
+        } finally {
+            (manager as any).traceIndex.delete(uriStr);
+            (manager as any).pendingValidationDocs.delete(uriStr);
+        }
+    });
+
+    // ===== R2 BUG-EXPOSING TESTS =====
+
+    test("R2: validateDocumentNow budget-trip resume does not skip trace after cross-file relocation", async () => {
+        const p = '/workspace/src/file.ts';
+        const otherPath = '/workspace/src/otherFile.ts';
+        const otherUriStr = mockVscode.Uri.file(otherPath).toString();
+        const doc = makeDoc('const keep1 = 1;\nconst keep2 = 2;\n', p);
+        const uriStr = doc.uri.toString();
+
+        const movedContent = 'function testFunc() {\n    console.log("hello");\n}';
+        const t0 = makeTrace({ id: 'reloc', filePath: p, content: movedContent, rangeOffset: [0, 5], lineRange: [9, 9] });
+        const t1 = makeTrace({ id: 'keep1', filePath: p, content: 'const keep1 = 1;', rangeOffset: [0, 16], lineRange: [9, 9] });
+        const t2 = makeTrace({ id: 'keep2', filePath: p, content: 'const keep2 = 2;', rangeOffset: [17, 33], lineRange: [9, 9] });
+        (manager as any).traceIndex.set(uriStr, new Set([t0, t1, t2]));
+
+        const origOpen = mockVscode.workspace.openTextDocument;
+        mockVscode.workspace.openTextDocument = async (uri: any) => {
+            if (uri.fsPath === otherPath) {
+                return makeDoc('\n// Some other file\nfunction testFunc() {\n    console.log("hello");\n}\nfunction calculatetotal() { return 0; }\n', otherPath);
+            }
+            throw new Error('not found');
+        };
+
+        const realNow = Date.now;
+        let clock = 0;
+        Date.now = () => (clock += 10);
+        try {
+            await manager.validateDocumentNow(doc);
+        } finally {
+            Date.now = realNow;
+            mockVscode.workspace.openTextDocument = origOpen;
+            (manager as any).traceIndex.delete(uriStr);
+            (manager as any).traceIndex.delete(otherUriStr);
+        }
+
+        assert.strictEqual(t0.filePath, otherPath, "t0 should relocate cross-file");
+        assert.deepStrictEqual(t1.lineRange, [0, 0], "t1 must NOT be skipped when t0 leaves traceIndex before budget trip");
+        assert.deepStrictEqual(t2.lineRange, [1, 1], "t2 must also be validated");
+    });
+
+    test("R2: handleTextDocumentChange pure right-shift above trace does not queue validation", async () => {
+        const p = '/workspace/src/pureShift.ts';
+        const snippet = 'function pureShiftTarget() { return 7; }';
+        const before = '// top\n' + snippet + '\n';
+        const inserted = '// added above\n';
+        const after = inserted + before;
+        const docAfter = makeDoc(after, p);
+        docAfter.version = 2;
+        const uriStr = docAfter.uri.toString();
+        const start = before.indexOf(snippet);
+        const trace = makeTrace({
+            id: 'ps1',
+            filePath: p,
+            content: snippet,
+            rangeOffset: [start, start + snippet.length],
+            lineRange: [1, 1],
+            orphaned: false,
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        try {
+            manager.handleTextDocumentChange({
+                document: docAfter,
+                contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: inserted }],
+            } as any);
+
+            assert.deepStrictEqual(trace.rangeOffset, [start + inserted.length, start + inserted.length + snippet.length]);
+            assert.deepStrictEqual(trace.lineRange, [2, 2]);
+            assert.strictEqual((manager as any).pendingValidationDocs.has(uriStr), false, "Pure right-shift should not schedule re-anchoring validation");
+        } finally {
+            (manager as any).traceIndex.delete(uriStr);
+            (manager as any).pendingValidationDocs.delete(uriStr);
+        }
+    });
+
+    test("R2: fuzzy-verified WeakMap cache skips repeated Tier C recovery without mutating trace.content", async () => {
+        const p = '/workspace/src/fuzzyCache.ts';
+        const stored = [
+            'function cacheTargetFlow(items) {',
+            '    let accumulator = 0;',
+            '    for (const item of items) {',
+            '        accumulator += item.amount * item.rate;',
+            '    }',
+            '    return accumulator;',
+            '}',
+        ].join('\n');
+        const drifted = stored.replace(/accumulator/g, 'totalSum').replace('let totalSum = 0;', '// note\n    let totalSum = 0;');
+        const text = '// header\n' + drifted + '\n// footer\n';
+        const doc = makeDoc(text, p);
+        const uriStr = doc.uri.toString();
+        const trace = makeTrace({
+            id: 'fc1',
+            filePath: p,
+            content: stored,
+            rangeOffset: [0, stored.length],
+            lineRange: [0, 6],
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const recoverSpy = vi.spyOn(manager as any, 'recoverTracePoints');
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.strictEqual(recoverSpy.mock.calls.length, 1, "First pass should run Tier C recovery");
+            assert.strictEqual(trace.content, stored, "trace.content must never be mutated");
+            assert.ok(!trace.orphaned);
+
+            // Second validation pass on new doc version where the live slice at rangeOffset is unchanged
+            const doc2 = makeDoc('// extra line above\n' + text, p);
+            doc2.version = 2;
+            const shift = '// extra line above\n'.length;
+            trace.rangeOffset = [trace.rangeOffset[0] + shift, trace.rangeOffset[1] + shift];
+            await manager.validateDocumentNow(doc2);
+            assert.strictEqual(recoverSpy.mock.calls.length, 1, "Second pass must hit fuzzyVerifiedCache and skip Tier C DP");
+        } finally {
+            recoverSpy.mockRestore();
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("R2: validateDocumentNow discards stale recovery if document.version changed mid-await", async () => {
+        const p = '/workspace/src/versionGuard.ts';
+        const doc = makeDoc('// empty\n', p);
+        doc.version = 1;
+        const uriStr = doc.uri.toString();
+        const trace = makeTrace({
+            id: 'vg1',
+            filePath: p,
+            content: 'function willDrift() { return 1; }',
+            rangeOffset: [0, 9],
+            lineRange: [0, 0],
+            orphaned: false,
+        });
+        (manager as any).traceIndex.set(uriStr, new Set([trace]));
+
+        const origRecover = (manager as any).recoverTracePoints;
+        (manager as any).recoverTracePoints = async () => {
+            // Simulate document edited mid-await
+            doc.version = 2;
+            return { offset: [50, 80], uri: mockVscode.Uri.file(p) };
+        };
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.deepStrictEqual(trace.rangeOffset, [0, 9], "Stale recovery offsets must be discarded when document.version changed mid-await");
+            assert.strictEqual(trace.orphaned, false, "Stale pass must not mark trace orphaned");
+        } finally {
+            (manager as any).recoverTracePoints = origRecover;
+            (manager as any).traceIndex.delete(uriStr);
+            (manager as any).pendingValidationDocs.delete(uriStr);
+        }
+    });
+
+    test("R2: searchAcrossWorkspace passes exclude glob to findFiles and shares per-pass file cache", async () => {
+        const p = '/workspace/src/multiOrphan.ts';
+        const doc = makeDoc('// blank\n', p);
+        const uriStr = doc.uri.toString();
+        const t1 = makeTrace({ id: 'mo1', filePath: p, content: 'alphaUniqueHelper(argOne, argTwo)', rangeOffset: [0, 5] });
+        const t2 = makeTrace({ id: 'mo2', filePath: p, content: 'betaUniqueHelper(argThree, argFour)', rangeOffset: [6, 10] });
+        (manager as any).traceIndex.set(uriStr, new Set([t1, t2]));
+
+        const origFindFiles = mockVscode.workspace.findFiles;
+        const origReadFile = mockVscode.workspace.fs.readFile;
+        const excludeArgs: unknown[] = [];
+        let candidateReads = 0;
+
+        mockVscode.workspace.findFiles = async (_pattern: string, exclude?: unknown) => {
+            excludeArgs.push(exclude);
+            return [mockVscode.Uri.file('/workspace/src/candidate.ts')];
+        };
+        mockVscode.workspace.fs.readFile = async () => {
+            candidateReads++;
+            return Buffer.from('function unrelated() { return 0; }');
+        };
+
+        try {
+            await manager.validateDocumentNow(doc);
+            assert.ok(excludeArgs.length >= 1);
+            assert.strictEqual(excludeArgs[0], '**/{node_modules,.git,dist,build,out}/**');
+            assert.strictEqual(candidateReads, 1, "Candidate workspace file should be read once across multiple orphaned traces in one pass");
+        } finally {
+            mockVscode.workspace.findFiles = origFindFiles;
+            mockVscode.workspace.fs.readFile = origReadFile;
+            (manager as any).traceIndex.delete(uriStr);
+        }
+    });
+
+    test("R2: validateActiveTreeBackground respects crossFileMisses cache and cancels on clear()", async () => {
+        const p = '/workspace/src/bgCache.ts';
+        const origFindFiles = mockVscode.workspace.findFiles;
+        const origReadFile = mockVscode.workspace.fs.readFile;
+        const origStat = mockVscode.workspace.fs.stat;
+        let findCalls = 0;
+        mockVscode.workspace.findFiles = async () => {
+            findCalls++;
+            return [];
+        };
+        mockVscode.workspace.fs.readFile = async () => Buffer.from('// no match');
+        mockVscode.workspace.fs.stat = async () => ({ type: 1 });
+
+        // Seed active tree directly via add()
+        const trace = makeTrace({
+            id: 'bg-orphan',
+            filePath: p,
+            content: 'uniqueMissingBackgroundFn(alpha, beta)',
+            rangeOffset: [0, 5],
+            orphaned: true,
+        });
+        (manager as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [trace] }];
+        (manager as any).activeTreeId = 'default';
+        (manager as any).rebuildTraceIndex();
+
+        try {
+            await manager.validateActiveTreeBackground();
+            const firstCalls = findCalls;
+            assert.strictEqual(firstCalls, 1);
+            await manager.validateActiveTreeBackground();
+            assert.strictEqual(findCalls, firstCalls, "Second validateActiveTreeBackground must respect crossFileMisses negative cache");
+
+            // Now test cancellation when clear() replaces active tree mid-background pass
+            const tClear = makeTrace({
+                id: 'bg-cancel',
+                filePath: p,
+                content: 'anotherMissingFn(gamma, delta)',
+                rangeOffset: [0, 5],
+                orphaned: false,
+            });
+            (manager as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [tClear] }];
+            (manager as any).rebuildTraceIndex();
+            mockVscode.workspace.findFiles = async (_p: string, _e: unknown, _m: unknown, token: any) => {
+                manager.clear();
+                assert.strictEqual(token?.isCancellationRequested, true, "clear() must cancel active treeValidationCts");
+                return [];
+            };
+            await manager.validateActiveTreeBackground();
+            assert.strictEqual(tClear.orphaned, false, "Cancelled background pass must not mutate stale trace");
+        } finally {
+            mockVscode.workspace.findFiles = origFindFiles;
+            mockVscode.workspace.fs.readFile = origReadFile;
+            mockVscode.workspace.fs.stat = origStat;
+            (manager as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [] }];
+            (manager as any).rebuildTraceIndex();
+        }
+    });
+
+    test("R2: handleTextDocumentChange and onDidCloseTextDocument cancel active validateDocumentNow CTS", async () => {
+        let closeCb: ((doc: any) => void) | undefined;
+        const origOnClose = mockVscode.workspace.onDidCloseTextDocument;
+        mockVscode.workspace.onDidCloseTextDocument = (cb: (doc: any) => void) => {
+            closeCb = cb;
+            return { dispose() {} };
+        };
+        const localMgr = new TraceManager(contextMock);
+        (localMgr as any).persist = () => {};
+        (localMgr as any).persistPositions = () => {};
+        mockVscode.workspace.onDidCloseTextDocument = origOnClose;
+
+        const p = '/workspace/src/cancelNow.ts';
+        const doc = makeDoc('// empty\n', p);
+        const uriStr = doc.uri.toString();
+        const t = makeTrace({ id: 'cn1', filePath: p, content: 'missingCancelFn(a, b)', rangeOffset: [0, 5], orphaned: false });
+        (localMgr as any).traceIndex.set(uriStr, new Set([t]));
+
+        const origRecover = (localMgr as any).recoverTracePoints;
+        let capturedToken: any;
+        (localMgr as any).recoverTracePoints = async (_d: any, _c: any, _e: any, _u: any, token: any) => {
+            capturedToken = token;
+            // Edit triggers cancellation
+            localMgr.handleTextDocumentChange({ document: doc, contentChanges: [] } as any);
+            return null;
+        };
+        try {
+            await localMgr.validateDocumentNow(doc);
+            assert.strictEqual(capturedToken?.isCancellationRequested, true, "handleTextDocumentChange must cancel active validateDocumentNow CTS");
+
+            // Now test close cancelling active validateDocumentNow CTS
+            let capturedToken2: any;
+            (localMgr as any).recoverTracePoints = async (_d: any, _c: any, _e: any, _u: any, token: any) => {
+                capturedToken2 = token;
+                closeCb?.(doc);
+                return null;
+            };
+            await localMgr.validateDocumentNow(doc);
+            assert.strictEqual(capturedToken2?.isCancellationRequested, true, "onDidCloseTextDocument must cancel active validateDocumentNow CTS");
+        } finally {
+            (localMgr as any).recoverTracePoints = origRecover;
+            localMgr.dispose();
+        }
+    });
+
+    function expectIndexConsistent(m: TraceManager) {
+        const idMap: Map<string, any> = (m as any).traceIdMap;
+        const parentMap: Map<string, string | null> = (m as any).parentIdMap;
+        const fileIndex: Map<string, Set<any>> = (m as any).traceIndex;
+        const expected = new Map<string, string | null>();
+        const expectedFiles = new Map<string, Set<any>>();
+        const walk = (list: any[], parent: string | null) => list.forEach(t => {
+            expected.set(t.id, parent);
+            assert.strictEqual(idMap.get(t.id), t);
+            const key = (m as any).fileIndexKey(t.filePath);
+            if (!expectedFiles.has(key)) { expectedFiles.set(key, new Set()); }
+            expectedFiles.get(key)!.add(t);
+            walk(t.children ?? [], t.id);
+        });
+        walk(m.getAll(), null);
+        assert.deepStrictEqual(Array.from(parentMap.entries()), Array.from(expected.entries()));
+        assert.deepStrictEqual(Array.from(idMap.keys()).sort(), Array.from(expected.keys()).sort());
+        assert.deepStrictEqual(Array.from(fileIndex.keys()).sort(), Array.from(expectedFiles.keys()).sort());
+        for (const [key, set] of expectedFiles) {
+            const actual = fileIndex.get(key)!;
+            assert.strictEqual(actual.size, set.size);
+            for (const item of actual) {
+                assert.ok(set.has(item));
+            }
+        }
+    }
+
+    test("Regression: cross-file recovery must not mutate trace or traceIndex if cancelled/version-changed during getDocAdapter", async () => {
+        const localMgr = new TraceManager(contextMock);
+        await localMgr.ensureReady();
+        (localMgr as any).persist = () => {};
+        (localMgr as any).persistPositions = () => {};
+
+        const oldPath = '/workspace/src/file.ts';
+        const otherPath = '/workspace/src/otherFile.ts';
+        const otherContent = `\n// Some other file\nfunction testFunc() {\n    console.log("hello");\n}\n`;
+        const doc = makeDoc('// empty\n', oldPath);
+        doc.version = 1;
+        const stored = 'function testFunc() {\n    console.log("hello");\n}';
+        const trace = makeTrace({
+            id: 'xfile-stale',
+            filePath: oldPath,
+            content: stored,
+            rangeOffset: [0, 5],
+            lineRange: [0, 0],
+            orphaned: false,
+        });
+        (localMgr as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [trace] }];
+        (localMgr as any).activeTreeId = 'default';
+        (localMgr as any).rebuildTraceIndex();
+
+        const origOpen = mockVscode.workspace.openTextDocument;
+        mockVscode.workspace.openTextDocument = async (uri: any) => {
+            if (uri.fsPath === otherPath) {
+                // Simulate document edit occurring while awaiting getDocAdapter(recovered.uri, false)
+                doc.version = 2;
+                return makeDoc(otherContent, otherPath);
+            }
+            throw new Error('not found');
+        };
+
+        try {
+            await localMgr.validateDocumentNow(doc);
+            assert.strictEqual(trace.filePath, oldPath, "Stale cross-file recovery must not mutate trace.filePath");
+            assert.deepStrictEqual(trace.rangeOffset, [0, 5], "Stale cross-file recovery must not mutate trace.rangeOffset");
+            assert.deepStrictEqual(trace.lineRange, [0, 0], "Stale cross-file recovery must not mutate trace.lineRange");
+            assert.strictEqual(trace.orphaned, false, "Stale cross-file recovery must not mutate trace.orphaned");
+            assert.ok(localMgr.getTracesForFile(oldPath).includes(trace), "Trace must remain indexed under oldPath");
+            assert.strictEqual(localMgr.getTracesForFile(otherPath).length, 0, "Trace must not be moved to otherPath index");
+            expectIndexConsistent(localMgr);
+        } finally {
+            mockVscode.workspace.openTextDocument = origOpen;
+            (localMgr as any).pendingValidationDocs.delete(doc.uri.toString());
+            localMgr.dispose();
+        }
+    });
+
+    test("Regression: runValidateDocumentNow persists and fires when slice 1 commits changes before version change/cancel during yield", async () => {
+        const localMgr = new TraceManager(contextMock);
+        await localMgr.ensureReady();
+        (localMgr as any).persist = () => {};
+        let persistPosCalls = 0;
+        let fireCalls = 0;
+        (localMgr as any).persistPositions = () => { persistPosCalls++; };
+        (localMgr as any)._onDidChangeTraces = { fire: () => { fireCalls++; }, event: () => ({ dispose() {} }), dispose() {} };
+
+        const p = '/workspace/src/budgetYield.ts';
+        const doc = makeDoc(LINES_TEXT, p);
+        doc.version = 1;
+        const t0 = makeTrace({ id: 'by0', filePath: p, content: 'line0', rangeOffset: [0, 5], lineRange: [9, 9] });
+        const t1 = makeTrace({ id: 'by1', filePath: p, content: 'line2', rangeOffset: [12, 17], lineRange: [9, 9] });
+        (localMgr as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [t0, t1] }];
+        (localMgr as any).activeTreeId = 'default';
+        (localMgr as any).rebuildTraceIndex();
+
+        // Force budget trip right after t0 is committed in slice 1, then cancel/bump version
+        // during the setTimeout(0) yield between slice 1 and slice 2.
+        const realNow = Date.now;
+        let clock = 0;
+        Date.now = () => (clock += 10);
+
+        const realSetTimeout = globalThis.setTimeout;
+        let injected = false;
+        (globalThis as any).setTimeout = (fn: any, ms?: number, ...args: any[]) => {
+            if (!injected && ms === 0) {
+                injected = true;
+                return realSetTimeout(() => {
+                    doc.version = 2;
+                    localMgr.handleTextDocumentChange({ document: doc, contentChanges: [] } as any);
+                    fn(...args);
+                }, 0);
+            }
+            return realSetTimeout(fn, ms, ...args);
+        };
+
+        try {
+            await localMgr.validateDocumentNow(doc);
+            assert.deepStrictEqual(t0.lineRange, [0, 0], "Slice 1 should have committed t0.lineRange");
+            assert.strictEqual(persistPosCalls, 1, "Committed slice 1 mutations must call persistPositions() even if yield sees version change/cancel");
+            assert.strictEqual(fireCalls, 1, "Committed slice 1 mutations must fire _onDidChangeTraces even if yield sees version change/cancel");
+            expectIndexConsistent(localMgr);
+        } finally {
+            Date.now = realNow;
+            (globalThis as any).setTimeout = realSetTimeout;
+            (localMgr as any).pendingValidationDocs.delete(doc.uri.toString());
+            localMgr.dispose();
+        }
+    });
+
+    test("Regression: runValidateDocumentNow persists and fires when slice 1 commits changes and slice 2 returns stale mid-await", async () => {
+        const localMgr = new TraceManager(contextMock);
+        await localMgr.ensureReady();
+        (localMgr as any).persist = () => {};
+        let persistPosCalls = 0;
+        let fireCalls = 0;
+        (localMgr as any).persistPositions = () => { persistPosCalls++; };
+        (localMgr as any)._onDidChangeTraces = { fire: () => { fireCalls++; }, event: () => ({ dispose() {} }), dispose() {} };
+
+        const p = '/workspace/src/budgetStale.ts';
+        const doc = makeDoc(LINES_TEXT, p);
+        doc.version = 1;
+        const t0 = makeTrace({ id: 'bs0', filePath: p, content: 'line0', rangeOffset: [0, 5], lineRange: [9, 9] });
+        const t1 = makeTrace({ id: 'bs1', filePath: p, content: 'missingContentThatTriggersRecover', rangeOffset: [6, 11], lineRange: [1, 1], orphaned: false });
+        (localMgr as any).trees = [{ id: 'default', name: 'Default', createdAt: 0, updatedAt: 0, traces: [t0, t1] }];
+        (localMgr as any).activeTreeId = 'default';
+        (localMgr as any).rebuildTraceIndex();
+
+        const origRecover = (localMgr as any).recoverTracePoints;
+        (localMgr as any).recoverTracePoints = async () => {
+            doc.version = 2; // edit mid-await in slice 2 → result.stale = true → early return
+            return null;
+        };
+
+        const realNow = Date.now;
+        let clock = 0;
+        Date.now = () => (clock += 10);
+
+        try {
+            await localMgr.validateDocumentNow(doc);
+            assert.deepStrictEqual(t0.lineRange, [0, 0], "Slice 1 should have committed t0.lineRange");
+            assert.strictEqual(t1.orphaned, false, "Stale slice 2 must not mutate t1.orphaned");
+            assert.strictEqual(persistPosCalls, 1, "Committed slice 1 mutations must call persistPositions() even when slice 2 returns stale");
+            assert.strictEqual(fireCalls, 1, "Committed slice 1 mutations must fire _onDidChangeTraces even when slice 2 returns stale");
+            expectIndexConsistent(localMgr);
+        } finally {
+            Date.now = realNow;
+            (localMgr as any).recoverTracePoints = origRecover;
+            (localMgr as any).pendingValidationDocs.delete(doc.uri.toString());
+            localMgr.dispose();
+        }
     });
 }
 
