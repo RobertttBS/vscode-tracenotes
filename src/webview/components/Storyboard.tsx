@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
 import {
     DndContext,
-    closestCorners,
-    pointerWithin,
     PointerSensor,
     useSensor,
     useSensors,
@@ -12,33 +10,6 @@ import {
     useDroppable,
     useDndContext,
 } from '@dnd-kit/core';
-
-/**
- * Custom collision: prefer pointer position for immediacy,
- * fall back to closest corners so tall cards don't miss drops
- * when the cursor grazes the boundary edge.
- */
-const customCollisionDetection = (args: Parameters<typeof pointerWithin>[0]) => {
-    const pointerCollisions = pointerWithin(args);
-    if (pointerCollisions.length > 0) {
-        // Optimize: Build a quick O(1) lookup map once per frame, rather than nesting `find`
-        const containerMap = new Map(args.droppableContainers.map(dc => [dc.id, dc]));
-
-        // Prioritize specific drop zones
-        const specificTarget = pointerCollisions.find((c) => {
-            const type = containerMap.get(c.id)?.data.current?.type;
-            return type === 'nesting-zone' || type === 'back-button';
-        });
-
-        if (specificTarget) {
-            return [specificTarget];
-        }
-
-        return pointerCollisions;
-    }
-    return closestCorners(args);
-};
-
 import {
     arrayMove,
     SortableContext,
@@ -49,7 +20,20 @@ import { CSS } from '@dnd-kit/utilities';
 import TraceCard from './TraceCard';
 import { postMessage } from '../utils/messaging';
 import { useWebviewState } from '../hooks/useWebviewState';
-import { TracePoint, MAX_DEPTH, TraceTree, ExtensionToWebviewMessage } from '../../types';
+import { VSCodeThemeProvider } from '../hooks/useVSCodeTheme';
+import {
+    customCollisionDetection,
+    findTraceById,
+    canNestTrace,
+    reconcileTraces,
+    isNavEntryValid,
+} from '../utils/treeHelpers';
+import {
+    PENDING_NAV_TTL_MS,
+    resolveCurrentNavEntry,
+    type PendingNavScope,
+} from '../utils/navigationHistory';
+import { TracePoint, MAX_DEPTH, TraceTree, ExtensionToWebviewMessage, NavigationHistoryEntry } from '../../types';
 
 // Renders only static, non-heavy UI — no SyntaxHighlighter mount,
 // no local state — so drag initiation stays at 60 fps.
@@ -109,11 +93,14 @@ const LazyRender: React.FC<{ height?: number; forceVisible?: boolean; children: 
     children,
 }) => {
     const ref = useRef<HTMLDivElement>(null);
-    const [visible, setVisible] = useState(false);
+    const [visible, setVisible] = useState(forceVisible);
 
     useEffect(() => {
-        // forceVisible is handled directly in render; skip observer when forced
-        if (forceVisible) { return; }
+        if (forceVisible) {
+            setVisible(true);
+            return;
+        }
+        if (visible) { return; }
         const el = ref.current;
         if (!el) { return; }
 
@@ -128,7 +115,7 @@ const LazyRender: React.FC<{ height?: number; forceVisible?: boolean; children: 
         );
         observer.observe(el);
         return () => observer.disconnect();
-    }, [forceVisible]);
+    }, [forceVisible, visible]);
 
     if (!visible && !forceVisible) {
         return (
@@ -160,7 +147,8 @@ const SortableTraceCard: React.FC<{
     onRelocate: (id: string) => void;
     onEnterGroup: (id: string) => void;
     showEnterGroup: boolean;
-}> = React.memo(({ trace, index, isFocused, autoFocusNote, onCardClick, onUpdateNote, onRemove, onRelocate, onEnterGroup, showEnterGroup }) => {
+    canNest: boolean;
+}> = React.memo(({ trace, index, isFocused, autoFocusNote, onCardClick, onUpdateNote, onRemove, onRelocate, onEnterGroup, showEnterGroup, canNest }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
         id: trace.id,
     });
@@ -168,7 +156,7 @@ const SortableTraceCard: React.FC<{
     const { setNodeRef: setNestingRef, isOver: isDragOverNesting } = useDroppable({
         id: `nest-${trace.id}`,
         data: { type: 'nesting-zone', targetId: trace.id },
-        disabled: !showEnterGroup || isDragging,
+        disabled: !canNest || isDragging,
     });
 
     const style: React.CSSProperties = {
@@ -208,7 +196,7 @@ const SortableTraceCard: React.FC<{
                 {showEnterGroup && (
                     <div 
                         ref={setNestingRef} 
-                        className={`nesting-drop-zone ${isDragOverNesting ? 'active' : ''}`}
+                        className={`nesting-drop-zone ${isDragOverNesting ? 'active' : ''} ${!canNest ? 'disabled' : ''}`}
                     >
                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
                             <NestingIcon />
@@ -229,7 +217,6 @@ import { ListIcon, PlusIcon, NestingIcon, BackIcon, BackArrowIcon, ForwardArrowI
 import { TreeList } from './TreeList';
 import FloatCanvas from './FloatCanvas';
 import { useNavigationHistory } from '../hooks/useNavigationHistory';
-import { NavigationHistoryEntry } from '../../types';
 
 const ToParentButton: React.FC<{ onToParent: () => void }> = ({ onToParent }) => {
     const { setNodeRef, isOver } = useDroppable({
@@ -270,7 +257,7 @@ const ToParentButton: React.FC<{ onToParent: () => void }> = ({ onToParent }) =>
     );
 };
 
-const Storyboard: React.FC = () => {
+const StoryboardContent: React.FC = () => {
     // Cached state: hydrated synchronously from vscode.getState(), debounced save on change
     const [traces, setTraces] = useWebviewState<TracePoint[]>('traces', []);
     const [treeName, setTreeName] = useWebviewState<string>('treeName', 'Trace');
@@ -281,11 +268,21 @@ const Storyboard: React.FC = () => {
     const [allTrees, setAllTrees] = useState<TraceTree[] | null>(null);
     const [activeTreeId, setActiveTreeId] = useWebviewState<string>('activeTreeId', '');
 
-    const { canGoBack, canGoForward, pushNavigation, goBack, goForward } = useNavigationHistory();
+    const entryIsValid = useCallback(
+        (entry: NavigationHistoryEntry) => isNavEntryValid(entry, treeList, activeTreeId, traces),
+        [treeList, activeTreeId, traces],
+    );
+
+    const { canGoBack, canGoForward, pushNavigation, goBack, goForward } = useNavigationHistory(entryIsValid);
 
     // Ref so the stable [] useEffect below always calls the latest pushNavigation/currentNavEntry
     // without re-subscribing the message listener on every render.
     const jumpToFadedTraceRef = useRef<((groupId: string | null, focusId: string) => void) | null>(null);
+    const pendingNavRef = useRef<PendingNavScope | null>(null);
+    const lastSyncedScopeRef = useRef<{ treeId: string; groupId: string | null }>({
+        treeId: activeTreeId,
+        groupId: currentGroupId,
+    });
 
     // Ephemeral state (not worth caching across tab switches)
     const [focusedId, setFocusedId] = useState<string | undefined>();
@@ -303,24 +300,14 @@ const Storyboard: React.FC = () => {
         useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     );
 
-    // Recursively find a trace by id in the tree
-    const findTraceById = useCallback((id: string, list: TracePoint[]): TracePoint | undefined => {
-        for (const t of list) {
-            if (t.id === id) { return t; }
-            if (t.children?.length) {
-                const found = findTraceById(id, t.children);
-                if (found) { return found; }
-            }
-        }
-        return undefined;
-    }, []);
-
     // Derive visible traces from the full tree based on currentGroupId
     const visibleTraces = useMemo(() => {
         if (currentGroupId === null) { return traces; }
         const group = findTraceById(currentGroupId, traces);
         return group?.children ?? [];
-    }, [traces, currentGroupId, findTraceById]);
+    }, [traces, currentGroupId]);
+
+    const visibleTraceIds = useMemo(() => visibleTraces.map(t => t.id), [visibleTraces]);
 
     const activeIndex = activeId ? visibleTraces.findIndex(item => item.id === activeId) : null;
     const activeTrace = activeId ? visibleTraces.find(item => item.id === activeId) : null;
@@ -339,12 +326,13 @@ const Storyboard: React.FC = () => {
 
     // Storyboard owns the sole extension→webview message subscription.
     useEffect(() => {
-        const listener = (event: MessageEvent) => {
-            const message: { type: string; payload?: unknown } = event.data;
+        const listener = (event: MessageEvent<ExtensionToWebviewMessage>) => {
+            const message = event.data;
+            if (!message || typeof message.type !== 'string') { return; }
             switch (message.type) {
                 case 'syncWorkspace': {
-                    const payload = message.payload as any;
-                    setTraces(payload.traces);
+                    const payload = message.payload;
+                    setTraces(prev => reconcileTraces(prev, payload.traces));
                     setTreeName(payload.treeName || 'Trace');
                     setCurrentGroupId(payload.activeGroupId);
                     setCurrentDepth(payload.activeDepth);
@@ -353,14 +341,42 @@ const Storyboard: React.FC = () => {
                     if (payload.treeId) {
                         setActiveTreeId(payload.treeId);
                     }
-                    if (payload.focusId) {
+
+                    const nextTreeId = payload.treeId || lastSyncedScopeRef.current.treeId;
+                    const scopeChanged =
+                        nextTreeId !== lastSyncedScopeRef.current.treeId ||
+                        payload.activeGroupId !== lastSyncedScopeRef.current.groupId;
+                    lastSyncedScopeRef.current = {
+                        treeId: nextTreeId,
+                        groupId: payload.activeGroupId,
+                    };
+
+                    const rawPending = pendingNavRef.current;
+                    const activePending = rawPending && (Date.now() - rawPending.timestamp) < PENDING_NAV_TTL_MS
+                        ? rawPending
+                        : null;
+                    if (!activePending && rawPending) {
+                        pendingNavRef.current = null;
+                    }
+
+                    if (activePending && activePending.treeId === nextTreeId && activePending.groupId === payload.activeGroupId) {
+                        pendingNavRef.current = null;
+                        if (payload.focusId) {
+                            setFocusedId(payload.focusId);
+                            setPendingFocusId(payload.focusId);
+                        } else {
+                            setFocusedId(activePending.focusId ?? undefined);
+                        }
+                    } else if (payload.focusId) {
                         setFocusedId(payload.focusId);
                         setPendingFocusId(payload.focusId);
+                    } else if (scopeChanged && !activePending) {
+                        setFocusedId(undefined);
                     }
                     break;
                 }
                 case 'focusCard': {
-                    const cardId = (message as { type: string; id: string | null }).id;
+                    const cardId = message.id;
                     setFocusedId(cardId ?? undefined);
                     if (cardId) {
                         if (scrollTimerRef.current) { clearTimeout(scrollTimerRef.current); }
@@ -374,21 +390,22 @@ const Storyboard: React.FC = () => {
                     break;
                 }
                 case 'allTreesData': {
-                    const payload = (message as { type: string; payload: { trees: TraceTree[] } }).payload;
-                    setAllTrees(payload.trees);
+                    setAllTrees(message.payload.trees);
                     break;
                 }
                 case 'jumpToFadedTrace': {
-                    const msg = message as Extract<ExtensionToWebviewMessage, { type: 'jumpToFadedTrace' }>;
-                    jumpToFadedTraceRef.current?.(msg.groupId, msg.focusId);
+                    jumpToFadedTraceRef.current?.(message.groupId, message.focusId);
                     break;
                 }
                 case 'minimapLayout': {
-                    const msg = message as Extract<ExtensionToWebviewMessage, { type: 'minimapLayout' }>;
                     const root = document.documentElement.style;
-                    root.setProperty('--float-card-width', `${msg.cardWidth}px`);
-                    root.setProperty('--float-col-gap', `${msg.columnGap}px`);
+                    root.setProperty('--float-card-width', `${message.cardWidth}px`);
+                    root.setProperty('--float-col-gap', `${message.columnGap}px`);
                     break;
+                }
+                default: {
+                    const _exhaustive: never = message;
+                    void _exhaustive;
                 }
             }
         };
@@ -397,7 +414,7 @@ const Storyboard: React.FC = () => {
             window.removeEventListener('message', listener);
             if (scrollTimerRef.current) { clearTimeout(scrollTimerRef.current); }
         };
-    }, []);
+    }, [scrollToCard, setActiveTreeId, setBreadcrumb, setCurrentDepth, setCurrentGroupId, setTraces, setTreeList, setTreeName]);
 
     // Tell the extension we're ready to receive data and get the initial tree list
     useEffect(() => {
@@ -545,22 +562,38 @@ const Storyboard: React.FC = () => {
 
     const currentNavEntry = useCallback((): NavigationHistoryEntry => {
         const s = navStateRef.current;
-        return {
-            treeId: s.activeTreeId,
-            groupId: s.currentGroupId,
-            focusId: s.focusedId ?? null,
-        };
+        return resolveCurrentNavEntry(
+            {
+                treeId: s.activeTreeId,
+                groupId: s.currentGroupId,
+                focusId: s.focusedId ?? null,
+            },
+            pendingNavRef.current,
+        );
     }, []);
 
     // Keep the ref current so the [] useEffect always calls the latest closure.
     useLayoutEffect(() => {
         jumpToFadedTraceRef.current = (groupId, focusId) => {
             pushNavigation(currentNavEntry());
+            pendingNavRef.current = null;
             postMessage({ command: 'jumpToGroup', groupId, focusId });
         };
     }, [pushNavigation, currentNavEntry]);
 
     const executeHistoryNav = useCallback((entry: NavigationHistoryEntry) => {
+        // Record pending target scope so rapid Back/Forward clicks (<50ms) before
+        // syncWorkspace arrives never read stale activeTreeId/currentGroupId.
+        pendingNavRef.current = {
+            treeId: entry.treeId,
+            groupId: entry.groupId,
+            focusId: entry.focusId,
+            timestamp: Date.now(),
+        };
+        navStateRef.current = {
+            ...navStateRef.current,
+            focusedId: entry.focusId ?? undefined,
+        };
         // Apply the target's focus locally so the highlight updates immediately,
         // even when the extension wouldn't echo a focusCard back (e.g. focusId
         // is null, or the no-op switchTree/jumpToGroup path fires no events).
@@ -574,41 +607,46 @@ const Storyboard: React.FC = () => {
         setViewMode('trace');
     }, []);
 
-    const treeIsValid = useCallback(
-        (entry: NavigationHistoryEntry) => treeList.some(t => t.id === entry.treeId),
-        [treeList],
-    );
-
     const handleGoBack = useCallback(() => {
-        const target = goBack(currentNavEntry(), treeIsValid);
+        const target = goBack(currentNavEntry(), entryIsValid);
         if (target) executeHistoryNav(target);
-    }, [goBack, currentNavEntry, treeIsValid, executeHistoryNav]);
+    }, [goBack, currentNavEntry, entryIsValid, executeHistoryNav]);
 
     const handleGoForward = useCallback(() => {
-        const target = goForward(currentNavEntry(), treeIsValid);
+        const target = goForward(currentNavEntry(), entryIsValid);
         if (target) executeHistoryNav(target);
-    }, [goForward, currentNavEntry, treeIsValid, executeHistoryNav]);
+    }, [goForward, currentNavEntry, entryIsValid, executeHistoryNav]);
 
     const handleEnterGroup = useCallback((id: string) => {
         pushNavigation(currentNavEntry());
+        pendingNavRef.current = null;
         postMessage({ command: 'enterGroup', id });
     }, [pushNavigation, currentNavEntry]);
 
     const handleToParent = useCallback(() => {
         pushNavigation(currentNavEntry());
+        pendingNavRef.current = null;
         postMessage({ command: 'exitGroup' });
     }, [pushNavigation, currentNavEntry]);
 
     const handleFloatNavigate = useCallback((groupId: string | null, focusId: string) => {
-        pushNavigation(currentNavEntry());
+        const cur = currentNavEntry();
+        if (cur.groupId === groupId && cur.focusId === focusId) {
+            setIsFloating(false);
+            if (focusId) { scrollToCard(focusId); }
+            return;
+        }
+        pushNavigation(cur);
+        pendingNavRef.current = null;
         setIsFloating(false);
         postMessage({ command: 'jumpToGroup', groupId, focusId });
-    }, [pushNavigation, currentNavEntry]);
+    }, [pushNavigation, currentNavEntry, scrollToCard]);
 
     const handleAddTrace = useCallback(() => {
         // Capture the pre-creation focus so Back returns there after the new
         // empty card becomes the live cursor (focusedId is set via syncWorkspace).
         pushNavigation(currentNavEntry());
+        pendingNavRef.current = null;
         postMessage({ command: 'addEmptyTrace' });
     }, [pushNavigation, currentNavEntry]);
 
@@ -618,16 +656,25 @@ const Storyboard: React.FC = () => {
     // for empty cards we just take focus.
     const handleCardClick = useCallback((trace: TracePoint) => {
         // Re-clicking the focused card (to re-center the editor) is not a new visit.
-        if (navStateRef.current.focusedId !== trace.id) {
-            pushNavigation(currentNavEntry());
+        const cur = currentNavEntry();
+        if (cur.focusId !== trace.id) {
+            pushNavigation(cur);
         }
+        if (pendingNavRef.current) {
+            pendingNavRef.current = {
+                ...pendingNavRef.current,
+                focusId: trace.id,
+                timestamp: Date.now(),
+            };
+        }
+        navStateRef.current = { ...navStateRef.current, focusedId: trace.id };
         setFocusedId(trace.id);
         if (trace.filePath) {
             postMessage({
                 command: 'jumpToCode',
                 id: trace.id,
                 filePath: trace.filePath,
-                range: trace.lineRange,
+                range: trace.lineRange ?? [0, 0],
             });
         }
     }, [pushNavigation, currentNavEntry]);
@@ -661,7 +708,13 @@ const Storyboard: React.FC = () => {
 
     // Tree Management Handlers
     const handleSwitchTree = useCallback((id: string) => {
-        pushNavigation(currentNavEntry());
+        const cur = currentNavEntry();
+        if (cur.treeId === id) {
+            setViewMode('trace');
+            return;
+        }
+        pushNavigation(cur);
+        pendingNavRef.current = null;
         postMessage({ command: 'switchTree', id });
         setViewMode('trace');
     }, [pushNavigation, currentNavEntry]);
@@ -685,7 +738,13 @@ const Storyboard: React.FC = () => {
     }, []);
 
     const handleNavigateToTrace = useCallback((treeId: string, groupId: string | null, focusId: string) => {
-        pushNavigation(currentNavEntry());
+        const cur = currentNavEntry();
+        if (cur.treeId === treeId && cur.groupId === groupId && cur.focusId === focusId) {
+            setViewMode('trace');
+            return;
+        }
+        pushNavigation(cur);
+        pendingNavRef.current = null;
         postMessage({ command: 'navigateToTrace', treeId, groupId, focusId });
         setViewMode('trace');
     }, [pushNavigation, currentNavEntry]);
@@ -694,6 +753,9 @@ const Storyboard: React.FC = () => {
         setAllTrees(null);
         postMessage({ command: 'requestAllTrees' });
     }, []);
+
+    const handleCloseFloat = useCallback(() => setIsFloating(false), []);
+    const handleCloseTreeList = useCallback(() => setViewMode('trace'), []);
 
     if (viewMode === 'list') {
         return (
@@ -704,7 +766,7 @@ const Storyboard: React.FC = () => {
                 onDelete={handleDeleteTree}
                 onImport={handleImportTrace}
                 onExport={handleExportAllData}
-                onClose={() => setViewMode('trace')}
+                onClose={handleCloseTreeList}
                 allTreeData={allTrees}
                 onNavigateToTrace={handleNavigateToTrace}
                 onRequestAllTrees={handleRequestAllTrees}
@@ -817,7 +879,7 @@ const Storyboard: React.FC = () => {
                         currentGroupId={currentGroupId}
                         focusedId={focusedId}
                         onNavigate={handleFloatNavigate}
-                        onClose={() => setIsFloating(false)}
+                        onClose={handleCloseFloat}
                     />
                 )}
             </div>
@@ -828,7 +890,7 @@ const Storyboard: React.FC = () => {
         <div className={`storyboard ${activeId ? 'is-dragging-any' : ''}`}>
             <DndContext sensors={sensors} collisionDetection={customCollisionDetection} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
                 {header}
-                <SortableContext items={visibleTraces.map(t => t.id)} strategy={verticalListSortingStrategy}>
+                <SortableContext items={visibleTraceIds} strategy={verticalListSortingStrategy}>
                     <div className="trace-list">
                         {visibleTraces.map((trace, index) => (
                             <SortableTraceCard
@@ -848,6 +910,7 @@ const Storyboard: React.FC = () => {
                                 onRelocate={handleRelocate}
                                 onEnterGroup={handleEnterGroup}
                                 showEnterGroup={currentDepth < MAX_DEPTH - 1}
+                                canNest={canNestTrace(currentDepth, activeTrace, trace.id)}
                             />
                         ))}
                     </div>
@@ -876,11 +939,17 @@ const Storyboard: React.FC = () => {
                     currentGroupId={currentGroupId}
                     focusedId={focusedId}
                     onNavigate={handleFloatNavigate}
-                    onClose={() => setIsFloating(false)}
+                    onClose={handleCloseFloat}
                 />
             )}
         </div>
     );
 };
+
+const Storyboard: React.FC = () => (
+    <VSCodeThemeProvider>
+        <StoryboardContent />
+    </VSCodeThemeProvider>
+);
 
 export default Storyboard;

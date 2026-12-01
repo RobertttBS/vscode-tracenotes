@@ -142,10 +142,16 @@ const TraceCard: React.FC<TraceCardProps> = ({ trace, index, autoFocusNote, onCa
         onCardClick(trace);
     }, [trace, onCardClick]);
 
+    const startEditing = useCallback(() => {
+        setEditing(true);
+    }, []);
+
     const handleNoteSave = useCallback(() => {
         setEditing(false);
-        onUpdateNote(trace.id, noteValue);
-    }, [trace.id, noteValue, onUpdateNote]);
+        if (noteValue !== trace.note) {
+            onUpdateNote(trace.id, noteValue);
+        }
+    }, [trace.id, trace.note, noteValue, onUpdateNote]);
 
     // Toggle a task-list checkbox without entering edit mode: persist + sync local state.
     const handleToggleCheckbox = useCallback((newNote: string) => {
@@ -346,12 +352,12 @@ const TraceCard: React.FC<TraceCardProps> = ({ trace, index, autoFocusNote, onCa
                         <MarkdownNote
                             note={trace.note}
                             onToggleCheckbox={handleToggleCheckbox}
-                            onClick={() => setEditing(true)}
+                            onClick={startEditing}
                         />
                     ) : (
                         <div
                             className="note-display"
-                            onClick={() => setEditing(true)}
+                            onClick={startEditing}
                             onPointerDown={(e) => e.stopPropagation()}
                             title="Click to edit note"
                         >

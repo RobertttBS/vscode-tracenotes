@@ -1,63 +1,61 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { useWebviewState } from './useWebviewState';
 import { NavigationHistoryEntry } from '../../types';
+import {
+    pushNavEntry,
+    hasValidNavEntry,
+    popBackNavEntry,
+    popForwardNavEntry,
+    type EntryValidator,
+} from '../utils/navigationHistory';
 
-const MAX_HISTORY = 20;
-
-type EntryValidator = (entry: NavigationHistoryEntry) => boolean;
-
-export function useNavigationHistory() {
+export function useNavigationHistory(defaultValidator?: EntryValidator) {
     const [backStack, setBackStack] = useWebviewState<NavigationHistoryEntry[]>('navBackStack', []);
     const [forwardStack, setForwardStack] = useWebviewState<NavigationHistoryEntry[]>('navForwardStack', []);
 
+    // Keep latest stacks in refs so rapid Back/Forward clicks (<50ms) inside the
+    // same event batch or before re-render always see the up-to-date stacks.
+    const stacksRef = useRef({ backStack, forwardStack });
+    stacksRef.current = { backStack, forwardStack };
+
     const pushNavigation = useCallback((current: NavigationHistoryEntry) => {
-        setBackStack(prev => {
-            const next = [...prev, current];
-            return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
-        });
-        setForwardStack([]);
+        const next = pushNavEntry(stacksRef.current, current);
+        stacksRef.current = next;
+        setBackStack(next.backStack);
+        setForwardStack(next.forwardStack);
     }, [setBackStack, setForwardStack]);
 
     // Scans from the top of the stack, skipping invalid entries in one pass.
     // Invalid entries are discarded (not moved to the other stack).
     const goBack = useCallback(
-        (current: NavigationHistoryEntry, isValid: EntryValidator): NavigationHistoryEntry | null => {
-            let i = backStack.length - 1;
-            while (i >= 0 && !isValid(backStack[i])) i--;
-            if (i < 0) {
-                if (backStack.length > 0) setBackStack([]);
-                return null;
+        (current: NavigationHistoryEntry, isValid: EntryValidator = defaultValidator ?? (() => true)): NavigationHistoryEntry | null => {
+            const { nextState, target } = popBackNavEntry(stacksRef.current, current, isValid);
+            if (nextState !== stacksRef.current) {
+                stacksRef.current = nextState;
+                setBackStack(nextState.backStack);
+                setForwardStack(nextState.forwardStack);
             }
-            const target = backStack[i];
-            setBackStack(prev => prev.slice(0, i));
-            setForwardStack(prev => [...prev, current]);
             return target;
         },
-        [backStack, setBackStack, setForwardStack],
+        [defaultValidator, setBackStack, setForwardStack],
     );
 
     const goForward = useCallback(
-        (current: NavigationHistoryEntry, isValid: EntryValidator): NavigationHistoryEntry | null => {
-            let i = forwardStack.length - 1;
-            while (i >= 0 && !isValid(forwardStack[i])) i--;
-            if (i < 0) {
-                if (forwardStack.length > 0) setForwardStack([]);
-                return null;
+        (current: NavigationHistoryEntry, isValid: EntryValidator = defaultValidator ?? (() => true)): NavigationHistoryEntry | null => {
+            const { nextState, target } = popForwardNavEntry(stacksRef.current, current, isValid);
+            if (nextState !== stacksRef.current) {
+                stacksRef.current = nextState;
+                setBackStack(nextState.backStack);
+                setForwardStack(nextState.forwardStack);
             }
-            const target = forwardStack[i];
-            setForwardStack(prev => prev.slice(0, i));
-            setBackStack(prev => {
-                const next = [...prev, current];
-                return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
-            });
             return target;
         },
-        [forwardStack, setBackStack, setForwardStack],
+        [defaultValidator, setBackStack, setForwardStack],
     );
 
     return {
-        canGoBack: backStack.length > 0,
-        canGoForward: forwardStack.length > 0,
+        canGoBack: hasValidNavEntry(backStack, defaultValidator),
+        canGoForward: hasValidNavEntry(forwardStack, defaultValidator),
         pushNavigation,
         goBack,
         goForward,

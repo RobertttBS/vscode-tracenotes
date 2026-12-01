@@ -976,7 +976,9 @@ code {
   top: 0;
   bottom: 0;
   width: 35%;
-  display: none;
+  display: flex;
+  visibility: hidden;
+  pointer-events: none;
   align-items: center;
   justify-content: center;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
@@ -991,7 +993,13 @@ code {
 
 /* Hide by default, show only when the parent wrapper has the dragging class and the card itself isn't the one being dragged */
 .storyboard.is-dragging-any .trace-card-wrapper:not(.card-ghost) .nesting-drop-zone {
-  display: flex;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.storyboard.is-dragging-any .trace-card-wrapper:not(.card-ghost) .nesting-drop-zone.disabled {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .nesting-drop-zone.active {

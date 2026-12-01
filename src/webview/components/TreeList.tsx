@@ -1,7 +1,8 @@
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { TrashIcon, SearchIcon } from './icons';
 import { TracePoint, TraceTree } from '../../types';
-import { FloatCard, flattenTraces } from './FloatCanvas';
+import { FloatCard } from './FloatCanvas';
+import { flattenTraces } from '../utils/canvasHelpers';
 import { parseQuery, matchTrace, collectHighlightTargets } from '../utils/search';
 
 interface TreeItem {

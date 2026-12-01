@@ -1,3 +1,5 @@
+import type { WebviewToExtensionMessage } from '../../types';
+
 // Type declarations for the VS Code webview API
 interface VsCodeApi {
     postMessage(message: unknown): void;
@@ -10,7 +12,7 @@ declare function acquireVsCodeApi(): VsCodeApi;
 export const vscode = acquireVsCodeApi();
 
 /** Send a message to the extension host */
-export function postMessage(message: Record<string, unknown>): void {
+export function postMessage(message: WebviewToExtensionMessage): void {
     vscode.postMessage(message);
 }
 

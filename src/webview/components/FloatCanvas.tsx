@@ -1,6 +1,9 @@
-import React, { useEffect, useRef, useCallback, useState, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useCallback, useState, useMemo } from 'react';
 import { TracePoint } from '../../types';
 import { parseQuery, matchTrace, collectHighlightTargets } from '../utils/search';
+import { flattenTraces, highlightMatches } from '../utils/canvasHelpers';
+
+export { flattenTraces, highlightMatches };
 
 const INITIAL_SCALE = 0.6;
 const MIN_SCALE = 0.15;
@@ -111,61 +114,6 @@ const FloatTree: React.FC<FloatTreeProps> = React.memo(({ traces, parentId, onNa
     );
 });
 
-// ─── Utilities ────────────────────────────────────────────────────────────────
-
-/** Depth-first pre-order flatten; recursion is safe since MAX_DEPTH caps the tree. */
-export function flattenTraces(
-    traces: TracePoint[],
-    parentId: string | null = null,
-): { trace: TracePoint; parentId: string | null }[] {
-    return traces.flatMap(trace => [
-        { trace, parentId },
-        ...flattenTraces(trace.children ?? [], trace.id),
-    ]);
-}
-
-export function highlightMatches(text: string, targets: string[]): React.ReactNode {
-    if (!targets.length || !text) return text;
-
-    const lower = text.toLowerCase();
-    const spans: { start: number; end: number }[] = [];
-
-    for (const target of targets) {
-        if (!target) continue;
-        const t = target.toLowerCase();
-        let idx = 0;
-        while ((idx = lower.indexOf(t, idx)) !== -1) {
-            spans.push({ start: idx, end: idx + t.length });
-            idx++;
-        }
-    }
-
-    if (!spans.length) return text;
-
-    // sort by start position, prefer longer span on ties
-    spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
-
-    // merge overlapping spans
-    const merged: { start: number; end: number }[] = [];
-    for (const s of spans) {
-        if (!merged.length || s.start >= merged[merged.length - 1].end) {
-            merged.push({ ...s });
-        } else {
-            merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, s.end);
-        }
-    }
-
-    const parts: React.ReactNode[] = [];
-    let last = 0;
-    for (const { start, end } of merged) {
-        if (start > last) parts.push(text.slice(last, start));
-        parts.push(<mark key={start} className="float-search-highlight">{text.slice(start, end)}</mark>);
-        last = end;
-    }
-    if (last < text.length) parts.push(text.slice(last));
-    return parts;
-}
-
 // ─── FloatCanvas ──────────────────────────────────────────────────────────────
 
 const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focusedId, onNavigate, onClose }) => {
@@ -179,6 +127,8 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
     const rafIdRef = useRef<number | null>(null);
 
     const [searchQuery, setSearchQuery] = useState('');
+    const searchQueryRef = useRef(searchQuery);
+    searchQueryRef.current = searchQuery;
     const searchInputRef = useRef<HTMLInputElement>(null);
 
     const parsedQuery = useMemo(() => {
@@ -186,12 +136,14 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         return q ? parseQuery(q) : null;
     }, [searchQuery]);
 
+    const flattenedTraces = useMemo(() => flattenTraces(traces), [traces]);
+
     const filteredCards = useMemo(() => {
         if (!parsedQuery) { return null; }
-        return flattenTraces(traces).filter(({ trace }) =>
+        return flattenedTraces.filter(({ trace }) =>
             matchTrace(parsedQuery, (trace.note ?? '') + '\n' + (trace.content ?? ''))
         );
-    }, [parsedQuery, traces]);
+    }, [parsedQuery, flattenedTraces]);
 
     const highlightTargets = useMemo(() => {
         if (!parsedQuery) return [];
@@ -294,7 +246,7 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
-                if (searchQuery) {
+                if (searchQueryRef.current) {
                     setSearchQuery('');
                 } else {
                     onClose();
@@ -303,19 +255,28 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         };
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
-    }, [onClose, searchQuery]);
+    }, [onClose]);
 
     // Auto-focus search input on mount
     useEffect(() => {
         searchInputRef.current?.focus();
     }, []);
 
-    // Refresh dimension cache when returning from search mode (canvas remounts)
+    // Apply transform imperatively on mount and when returning from search mode so React
+    // re-renders (e.g. focusedId / traces updates) never clobber the user's pan/zoom.
+    useLayoutEffect(() => {
+        if (filteredCards === null) {
+            applyTransform();
+        }
+    }, [filteredCards, applyTransform]);
+
+    // Refresh dimension cache when returning from search mode or when traces change while open
     useEffect(() => {
         if (filteredCards === null) {
-            requestAnimationFrame(() => updateDimCache());
+            const raf = requestAnimationFrame(() => updateDimCache());
+            return () => cancelAnimationFrame(raf);
         }
-    }, [filteredCards, updateDimCache]);
+    }, [filteredCards, traces, updateDimCache]);
 
     const handleWheel = useCallback((e: React.WheelEvent) => {
         if (filteredCards !== null) { return; }
@@ -355,7 +316,7 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         if (overlayRef.current) {
             overlayRef.current.classList.add('dragging');
         }
-    }, []);
+    }, [filteredCards]);
 
     const handleMouseMove = useCallback((e: React.MouseEvent) => {
         if (!isDraggingRef.current || filteredCards !== null) { return; }
@@ -420,7 +381,6 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
                 <div
                     ref={canvasRef}
                     className="float-canvas"
-                    style={{ transform: `translate(${panRef.current.x}px, ${panRef.current.y}px) scale(${INITIAL_SCALE})` }}
                 >
                     <FloatTree traces={traces} parentId={null} onNavigate={onNavigate} focusedId={focusedId} />
                 </div>
