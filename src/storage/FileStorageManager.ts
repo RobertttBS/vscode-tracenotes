@@ -1,6 +1,7 @@
 // src/storage/FileStorageManager.ts
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as fsp from 'fs/promises';
 import { createHash } from 'crypto';
 import { TracePoint, TraceTree } from '../types';
 import { resolveProjectId, ProjectId } from './projectId';
@@ -28,6 +29,12 @@ export class FileStorageManager {
     private readonly backupName = 'tracenotes.backup.json';
     private readonly tempName = 'tracenotes.temp.json';
     private readonly positionsName = 'tracenotes.positions.json';
+    private readonly positionsBackupName = 'tracenotes.positions.backup.json';
+    private readonly positionsTempName = 'tracenotes.positions.temp.json';
+    private readonly lockName = 'tracenotes.lock';
+
+    private static readonly LOCK_STALE_MS = 10_000;
+    private static readonly LOCK_TIMEOUT_MS = 5_000;
 
     private readonly logger: vscode.LogOutputChannel;
     private sharedDir: Promise<{ dir: vscode.Uri; project: ProjectId }> | undefined;
@@ -36,6 +43,10 @@ export class FileStorageManager {
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.logger = vscode.window.createOutputChannel('TraceNotes Storage', { log: true });
+    }
+
+    public dispose(): void {
+        this.logger.dispose?.();
     }
 
     /** Workspace root when sharing applies (a folder is open), else undefined. */
@@ -63,14 +74,12 @@ export class FileStorageManager {
     }
 
     private async updateProjectEntry(dir: vscode.Uri, id: string, edit: (folders: string[]) => string[]): Promise<void> {
-        const uri = vscode.Uri.joinPath(dir, 'project.json');
-        const entry = this.parse<ProjectEntry>(await this.readText(uri), uri);
-        const next: ProjectEntry = { id, folders: edit(entry?.folders ?? []) };
-        try {
-            await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(JSON.stringify(next)));
-        } catch (e) {
-            this.logger.error('Failed to write project.json', e as Error);
-        }
+        await this.withFileLock(dir, async () => {
+            const uri = vscode.Uri.joinPath(dir, 'project.json');
+            const entry = this.parse<ProjectEntry>(await this.readText(uri), uri);
+            const next: ProjectEntry = { id, folders: edit(entry?.folders ?? []) };
+            await this.atomicWrite(dir, 'project.json', 'project.backup.json', 'project.temp.json', JSON.stringify(next), false);
+        });
     }
 
     /** This folder's project ID, or undefined when no folder is open. */
@@ -144,10 +153,17 @@ export class FileStorageManager {
     /**
      * Atomically persists text to `dir/name`:
      *   1. Write to a temp file.
-     *   2. Rotate the current main file to backup.
+     *   2. Rotate the current main file to backup atomically via temp + rename.
      *   3. Rename temp → main (OS-level atomic on most filesystems).
      */
-    private async atomicWrite(dir: vscode.Uri, name: string, backupName: string, tempName: string, text: string): Promise<boolean> {
+    private async atomicWrite(
+        dir: vscode.Uri,
+        name: string,
+        backupName: string,
+        tempName: string,
+        text: string,
+        showPopup = true,
+    ): Promise<boolean> {
         const fileUri   = vscode.Uri.joinPath(dir, name);
         const backupUri = vscode.Uri.joinPath(dir, backupName);
         // Unique per write: windows of one project share `dir`.
@@ -158,9 +174,16 @@ export class FileStorageManager {
             //    machine-read only; pretty-printing roughly doubles the bytes)
             await vscode.workspace.fs.writeFile(tempUri, new TextEncoder().encode(text));
 
-            // 2. Rotate old main → backup (if main exists)
+            // 2. Rotate old main → backup atomically (if main exists)
             if (await this.uriExists(fileUri)) {
-                await vscode.workspace.fs.copy(fileUri, backupUri, { overwrite: true });
+                const backupTempUri = vscode.Uri.joinPath(dir, `${backupName}.temp.${crypto.randomUUID().slice(0, 8)}`);
+                try {
+                    await vscode.workspace.fs.copy(fileUri, backupTempUri, { overwrite: true });
+                    await vscode.workspace.fs.rename(backupTempUri, backupUri, { overwrite: true });
+                } catch (e) {
+                    try { await vscode.workspace.fs.delete(backupTempUri); } catch { /* ignore */ }
+                    throw e;
+                }
             }
 
             // 3. Atomically promote temp → main
@@ -168,7 +191,9 @@ export class FileStorageManager {
             return true;
         } catch (e) {
             this.logger.error(`Failed to persist ${name}.`, e as Error);
-            vscode.window.showErrorMessage('TraceNotes: Failed to save data.');
+            if (showPopup) {
+                vscode.window.showErrorMessage('TraceNotes: Failed to save data.');
+            }
             // Clean up the temp file if it was created before the failure
             try { await vscode.workspace.fs.delete(tempUri); } catch { /* ignore */ }
             return false;
@@ -182,9 +207,18 @@ export class FileStorageManager {
 
         const root = this.root;
         const json = JSON.stringify(root ? toShared(trees, root.fsPath) : trees);
-        this.lastSharedJson = json; // set before writing so the watcher event of our own write is ignored
-        const ok = await this.atomicWrite(storageDir, this.fileName, this.backupName, this.tempName, json);
-        if (ok) { this.logger.info('Trace trees saved successfully.'); }
+        const ok = await this.withFileLock(storageDir, async () => {
+            // Set before the rename: the watcher can fire before atomicWrite returns.
+            const prev = this.lastSharedJson;
+            this.lastSharedJson = json;
+            const wrote = await this.atomicWrite(storageDir, this.fileName, this.backupName, this.tempName, json);
+            if (wrote) {
+                this.logger.info('Trace trees saved successfully.');
+            } else {
+                this.lastSharedJson = prev;
+            }
+            return wrote;
+        });
         const positionsOk = root ? await this.writePositions(trees) : true;
         return ok && positionsOk;
     }
@@ -212,7 +246,7 @@ export class FileStorageManager {
             this.logger.error('Failed to create storage directory', e as Error);
             return false;
         }
-        return this.atomicWrite(dir, this.positionsName, 'tracenotes.positions.backup.json', 'tracenotes.positions.temp.json', JSON.stringify(positions));
+        return this.atomicWrite(dir, this.positionsName, this.positionsBackupName, this.positionsTempName, JSON.stringify(positions));
     }
 
     /**
@@ -250,7 +284,9 @@ export class FileStorageManager {
         data = await this.migrateLegacy(data, root);
         if (data) {
             const positionsUri = vscode.Uri.joinPath(this.context.storageUri!, this.positionsName);
-            const positions = this.parse<Positions>(await this.readText(positionsUri), positionsUri);
+            const positionsBackupUri = vscode.Uri.joinPath(this.context.storageUri!, this.positionsBackupName);
+            const positions = this.parse<Positions>(await this.readText(positionsUri), positionsUri)
+                ?? this.parse<Positions>(await this.readText(positionsBackupUri), positionsBackupUri);
             if (positions) { data.forEach(tree => applyPositions(tree.traces, positions)); }
         }
         // No persisted data at all — caller should init with defaults
@@ -294,15 +330,23 @@ export class FileStorageManager {
     }
 
     private async readText(uri: vscode.Uri): Promise<string | null> {
-        if (!(await this.uriExists(uri))) {
-            return null;
+        const maxAttempts = 4;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            try {
+                if (!(await this.uriExists(uri))) {
+                    return null;
+                }
+                return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+            } catch (e) {
+                if (isTransientFsError(e) && attempt < maxAttempts - 1) {
+                    await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)));
+                    continue;
+                }
+                this.logger.error(`Failed to read ${uri.path}`, e as Error);
+                return null;
+            }
         }
-        try {
-            return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
-        } catch (e) {
-            this.logger.error(`Failed to read ${uri.path}`, e as Error);
-            return null;
-        }
+        return null;
     }
 
     private parse<T>(text: string | null, uri: vscode.Uri): T | null {
@@ -319,8 +363,113 @@ export class FileStorageManager {
         try {
             await vscode.workspace.fs.stat(uri);
             return true;
-        } catch {
+        } catch (e) {
+            if (isTransientFsError(e)) { throw e; }
             return false;
+        }
+    }
+
+    /**
+     * Advisory cross-window lockfile (`tracenotes.lock`) using exclusive `wx` creation
+     * and stale-lock recovery (dead PID or expired age).
+     */
+    private async withFileLock<T>(dir: vscode.Uri, fn: () => Promise<T>): Promise<T> {
+        const scheme = (dir as { scheme?: string }).scheme;
+        if (scheme && scheme !== 'file') {
+            return fn();
+        }
+        const lockPath = path.join(dir.fsPath, this.lockName);
+        const nonce = crypto.randomUUID();
+        const deadline = Date.now() + FileStorageManager.LOCK_TIMEOUT_MS;
+        let acquired = false;
+
+        while (Date.now() < deadline) {
+            try {
+                const fh = await fsp.open(lockPath, 'wx');
+                try {
+                    await fh.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now(), nonce }), 'utf8');
+                } finally {
+                    await fh.close();
+                }
+                acquired = true;
+                break;
+            } catch (e) {
+                const code = (e as NodeJS.ErrnoException)?.code;
+                if (code === 'ENOENT') {
+                    await fsp.mkdir(dir.fsPath, { recursive: true }).catch(() => {});
+                    continue;
+                }
+                if (code !== 'EEXIST') {
+                    this.logger.warn(`Lock acquisition skipped (${code ?? 'unknown'}): ${(e as Error).message}`);
+                    break;
+                }
+                if (await this.tryClearStaleLock(lockPath)) {
+                    continue;
+                }
+                await new Promise(resolve => setTimeout(resolve, 15 + Math.random() * 15));
+            }
+        }
+
+        if (!acquired) {
+            this.logger.warn(`Timed out waiting for lock ${lockPath}; proceeding without lock.`);
+        }
+
+        try {
+            return await fn();
+        } finally {
+            if (acquired) {
+                try {
+                    const current = await fsp.readFile(lockPath, 'utf8');
+                    const parsed = JSON.parse(current) as { nonce?: string };
+                    if (parsed.nonce === nonce) {
+                        await fsp.unlink(lockPath);
+                    }
+                } catch { /* unreadable or gone: not provably ours, leave it */ }
+            }
+        }
+    }
+
+    /**
+     * Breaks a stale lock. Breakers serialize on `<lock>.break` and re-check under it,
+     * so a waiter that saw the old stale lock can't unlink the fresh one another window just took.
+     * Returns true when the caller should retry acquiring now.
+     */
+    private async tryClearStaleLock(lockPath: string): Promise<boolean> {
+        const state = await this.lockState(lockPath);
+        if (state !== 'stale') { return state === 'gone'; }
+        const breakPath = `${lockPath}.break`;
+        try {
+            await (await fsp.open(breakPath, 'wx')).close();
+        } catch {
+            // ponytail: a crash while holding .break leaves it behind; age it out like the lock.
+            const st = await fsp.stat(breakPath).catch(() => null);
+            if (st && Date.now() - st.mtimeMs > FileStorageManager.LOCK_STALE_MS) {
+                await fsp.unlink(breakPath).catch(() => {});
+            }
+            return false;
+        }
+        try {
+            if (await this.lockState(lockPath) === 'stale') {
+                await fsp.unlink(lockPath).catch(() => {});
+            }
+            return true;
+        } finally {
+            await fsp.unlink(breakPath).catch(() => {});
+        }
+    }
+
+    private async lockState(lockPath: string): Promise<'gone' | 'stale' | 'held'> {
+        try {
+            const [raw, stat] = await Promise.all([fsp.readFile(lockPath, 'utf8'), fsp.stat(lockPath)]);
+            let parsed: { pid?: unknown; ts?: unknown } | null = null;
+            try { parsed = JSON.parse(raw); } catch { /* partial/corrupt lock */ }
+            const ts = typeof parsed?.ts === 'number' ? parsed.ts : stat.mtimeMs;
+            const ageStale = Date.now() - ts > FileStorageManager.LOCK_STALE_MS;
+            const pid = typeof parsed?.pid === 'number' ? parsed.pid : null;
+            const pidDead = pid !== null && pid > 0 && pid !== process.pid && !isProcessAlive(pid);
+            return ageStale || pidDead ? 'stale' : 'held';
+        } catch (e) {
+            return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'gone' : 'held';
         }
     }
 }
@@ -359,4 +508,23 @@ export function mergeTrees(target: TraceTree[], incoming: TraceTree[], label: st
 
 function reId(traces: TracePoint[]): TracePoint[] {
     return traces.map(t => ({ ...t, id: crypto.randomUUID(), children: t.children && reId(t.children) }));
+}
+
+function isProcessAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (e) {
+        return (e as NodeJS.ErrnoException)?.code !== 'ESRCH';
+    }
+}
+
+/**
+ * Busy/locked file errors worth a short retry. VS Code wraps Node errors in
+ * FileSystemError (`NoPermissions`, `Unavailable`, or `Unknown` with the errno in the message).
+ */
+function isTransientFsError(e: unknown): boolean {
+    const code = String((e as { code?: unknown })?.code ?? '');
+    return /^(NoPermissions|Unavailable|EBUSY|EPERM|EAGAIN)$/.test(code)
+        || /\b(EBUSY|EAGAIN)\b/.test((e as Error)?.message ?? '');
 }
