@@ -1,9 +1,25 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('vscode', () => import('../test/vscodeMock'));
+vi.mock('vscode', async () => {
+    const base = await import('../test/vscodeMock');
+    return {
+        ...base,
+        env: { uriScheme: 'vscode' },
+        commands: { registerCommand: () => ({ dispose() {} }) },
+        workspace: new Proxy(base.workspace, {
+            get(target, prop, receiver) {
+                if (prop === 'onDidChangeWorkspaceFolders') {
+                    return () => ({ dispose() {} });
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        }),
+    };
+});
 
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { Uri, workspace, config, makeDoc } from '../test/vscodeMock';
@@ -326,6 +342,77 @@ describe('bridge handle()', () => {
         await expect(run('refresh', { all: 'true', id: same.id })).rejects.toThrow(/--all takes no/);
     });
 
+    it('check, refresh --all, and refresh <id> bypass the 30s cross-file miss cache to immediately relocate moved traces', async () => {
+        const origFindFiles = workspace.findFiles;
+        (workspace as any).findFiles = async () => Object.keys(files).map(p => Uri.file(p));
+        const makeCodeCard = (name: string, file: string, fnName: string) => {
+            const snippet = `function ${fnName}() { return 42; }`;
+            const body = `const a = 1;\n${snippet}\nconst z = 2;\n`;
+            files[file] = body;
+            fs.writeFileSync(file, body);
+            const start = body.indexOf(snippet);
+            return {
+                body,
+                trace: card(name, { filePath: file, rangeOffset: [start, start + snippet.length], lineRange: [1, 1], content: snippet, lang: 'typescript' }),
+            };
+        };
+        try {
+            // 1) check: initial miss records crossFileMisses, then moving code to another file and re-running check relocates it
+            const srcA = path.join(root, 'check-a.ts');
+            const dstA = path.join(root, 'check-b.ts');
+            const { body: bodyA, trace: tCheck } = makeCodeCard('moved-check', srcA, 'movedForCheck');
+            m.add(tCheck);
+
+            files[srcA] = 'const unrelated = 0;\n';
+            fs.writeFileSync(srcA, files[srcA]);
+            const firstCheck = await run('check');
+            expect(m.findTraceById(tCheck.id)!.orphaned).toBe(true);
+            expect(firstCheck.warnings).toEqual([expect.stringMatching(/orphaned/)]);
+
+            files[dstA] = bodyA;
+            fs.writeFileSync(dstA, bodyA);
+            const secondCheck = await run('check');
+            expect(secondCheck.warnings).toEqual([]);
+            expect(m.findTraceById(tCheck.id)).toMatchObject({ filePath: dstA, orphaned: false, lineRange: [1, 1] });
+
+            // 2) refresh --all: bypasses crossFileMisses after a recent check miss
+            const srcB = path.join(root, 'refresh-all-a.ts');
+            const dstB = path.join(root, 'refresh-all-b.ts');
+            const { body: bodyB, trace: tRefreshAll } = makeCodeCard('moved-refresh-all', srcB, 'movedForRefreshAll');
+            m.add(tRefreshAll);
+
+            files[srcB] = 'const stillNothing = 0;\n';
+            fs.writeFileSync(srcB, files[srcB]);
+            await run('check');
+            expect(m.findTraceById(tRefreshAll.id)!.orphaned).toBe(true);
+
+            files[dstB] = bodyB;
+            fs.writeFileSync(dstB, bodyB);
+            const refreshAllRes = await run('refresh', { all: 'true' });
+            expect(refreshAllRes.warnings).toBeUndefined();
+            expect(m.findTraceById(tRefreshAll.id)).toMatchObject({ filePath: dstB, orphaned: false, lineRange: [1, 1] });
+
+            // 3) refresh <id>: bypasses crossFileMisses after a recent check miss
+            const srcC = path.join(root, 'refresh-id-a.ts');
+            const dstC = path.join(root, 'refresh-id-b.ts');
+            const { body: bodyC, trace: tRefreshId } = makeCodeCard('moved-refresh-id', srcC, 'movedForRefreshId');
+            m.add(tRefreshId);
+
+            files[srcC] = 'const goneFromHere = 0;\n';
+            fs.writeFileSync(srcC, files[srcC]);
+            await run('check');
+            expect(m.findTraceById(tRefreshId.id)!.orphaned).toBe(true);
+
+            files[dstC] = bodyC;
+            fs.writeFileSync(dstC, bodyC);
+            const refreshIdRes = await run('refresh', { id: tRefreshId.id });
+            expect(refreshIdRes.refreshed).toHaveLength(1);
+            expect(m.findTraceById(tRefreshId.id)).toMatchObject({ filePath: dstC, orphaned: false, lineRange: [1, 1] });
+        } finally {
+            (workspace as any).findFiles = origFindFiles;
+        }
+    });
+
     it('move takes a trace and its children to another tree, keeping ids', async () => {
         const a = card('a', { children: [card('kid')] }), keep = card('keep');
         m.add(a); m.add(keep);
@@ -477,6 +564,533 @@ describe('syncAgentSkills()', () => {
             expect(fs.readFileSync(skill('.claude'), 'utf8')).toBe(fresh);
         } finally {
             fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('skips agents whose config path is a regular file instead of a directory (no ENOTDIR)', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-home-file-'));
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            fs.writeFileSync(path.join(home, '.claude'), 'not a directory');
+            fs.mkdirSync(path.join(home, '.codex'));
+
+            syncAgentSkills('/ext', home);
+
+            expect(errSpy).not.toHaveBeenCalled();
+            expect(fs.readFileSync(path.join(home, '.claude'), 'utf8')).toBe('not a directory');
+            expect(fs.readFileSync(path.join(home, '.codex', 'skills', 'tracenotes', 'SKILL.md'), 'utf8')).toContain('name: tracenotes');
+        } finally {
+            errSpy.mockRestore();
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('refuses to overwrite symlinked SKILL.md, skills/tracenotes, or skills directories', () => {
+        if (process.platform === 'win32') { return; }
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-home-sym-'));
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const victim = path.join(home, 'victim.txt');
+            fs.writeFileSync(victim, 'secret-dotfile');
+
+            // Case 1: SKILL.md is a symlink
+            const claudeSkillDir = path.join(home, '.claude', 'skills', 'tracenotes');
+            fs.mkdirSync(claudeSkillDir, { recursive: true });
+            fs.symlinkSync(victim, path.join(claudeSkillDir, 'SKILL.md'));
+
+            // Case 2: skills/tracenotes is a symlink to a dir
+            const realDir = path.join(home, 'real-skill-dir');
+            fs.mkdirSync(realDir);
+            fs.writeFileSync(path.join(realDir, 'SKILL.md'), 'linked-dir-skill');
+            fs.mkdirSync(path.join(home, '.codex', 'skills'), { recursive: true });
+            fs.symlinkSync(realDir, path.join(home, '.codex', 'skills', 'tracenotes'));
+
+            // Case 3: skills itself is a symlink
+            const realSkillsParent = path.join(home, 'real-skills-parent');
+            fs.mkdirSync(path.join(realSkillsParent, 'tracenotes'), { recursive: true });
+            fs.writeFileSync(path.join(realSkillsParent, 'tracenotes', 'SKILL.md'), 'linked-skills-parent');
+            fs.mkdirSync(path.join(home, '.cursor'));
+            fs.symlinkSync(realSkillsParent, path.join(home, '.cursor', 'skills'));
+
+            syncAgentSkills('/ext', home);
+
+            expect(fs.readFileSync(victim, 'utf8')).toBe('secret-dotfile');
+            expect(fs.readFileSync(path.join(realDir, 'SKILL.md'), 'utf8')).toBe('linked-dir-skill');
+            expect(fs.readFileSync(path.join(realSkillsParent, 'tracenotes', 'SKILL.md'), 'utf8')).toBe('linked-skills-parent');
+        } finally {
+            warnSpy.mockRestore();
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('writes SKILL.md atomically across concurrent syncAgentSkills calls without leaving .tmp files', async () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-home-race-'));
+        try {
+            fs.mkdirSync(path.join(home, '.claude'));
+            await Promise.all(Array.from({ length: 8 }, () => Promise.resolve().then(() => syncAgentSkills('/ext', home))));
+            const skillDir = path.join(home, '.claude', 'skills', 'tracenotes');
+            expect(fs.readdirSync(skillDir)).toEqual(['SKILL.md']);
+            expect(fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8')).toContain('name: tracenotes');
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+});
+
+function sendNdjson(socketPath: string, chunks: string[]): Promise<any> {
+    return new Promise((resolve, reject) => {
+        const sock = net.connect(socketPath);
+        let out = '';
+        sock.setEncoding('utf8');
+        sock.on('error', reject);
+        sock.on('data', d => { out += d; });
+        sock.on('end', () => {
+            try {
+                resolve(JSON.parse(out.trim()));
+            } catch (err) {
+                reject(err);
+            }
+        });
+        sock.on('connect', () => {
+            let i = 0;
+            const writeNext = () => {
+                if (i < chunks.length) {
+                    sock.write(chunks[i++], () => setTimeout(writeNext, 5));
+                }
+            };
+            writeNext();
+        });
+    });
+}
+
+describe('startBridge() / serve() socket IPC', () => {
+    let shortHome: string;
+    let prevHome: string | undefined;
+    let bridgeTm: TraceManager | undefined;
+    let subscriptions: { dispose(): void }[] = [];
+    let runDir: string;
+    let entryPath: string;
+    let sockPath: string;
+    let token: string;
+
+    beforeEach(async () => {
+        // Keep temp HOME short to stay well under the POSIX 104-byte sun_path limit.
+        shortHome = fs.mkdtempSync('/tmp/tn-srv-');
+        prevHome = process.env.HOME;
+        process.env.HOME = shortHome;
+        subscriptions = [];
+
+        vi.resetModules();
+        const serverMod = await import('./server');
+        const regMod = await import('./registry');
+        const tmMod = await import('../traceManager');
+        const vscodeMod = await import('../test/vscodeMock');
+
+        runDir = regMod.RUN_DIR;
+        expect(runDir.startsWith(shortHome)).toBe(true);
+
+        const wsDir = path.join(shortHome, 'ws');
+        fs.mkdirSync(wsDir, { recursive: true });
+        vscodeMod.config.projectId = 'ipc-test-project';
+        vscodeMod.workspace.workspaceFolders = [{ uri: vscodeMod.Uri.file(wsDir), name: 'ws' }];
+
+        const state = new Map<string, unknown>();
+        bridgeTm = new tmMod.TraceManager({
+            subscriptions: [],
+            globalStorageUri: vscodeMod.Uri.file(path.join(shortHome, 'global')),
+            storageUri: vscodeMod.Uri.file(path.join(shortHome, 'storage')),
+            workspaceState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => { state.set(k, v); } },
+        } as any);
+        await bridgeTm.ensureReady();
+
+        const ctx = {
+            extensionPath: path.join(shortHome, 'ext'),
+            subscriptions,
+        } as any;
+        serverMod.startBridge(ctx, bridgeTm);
+
+        entryPath = regMod.entryFile(process.pid, runDir);
+        const deadline = Date.now() + 3000;
+        let parsed: { socket: string; token: string } | undefined;
+        while (Date.now() < deadline) {
+            try {
+                parsed = JSON.parse(fs.readFileSync(entryPath, 'utf8'));
+                break;
+            } catch {
+                await new Promise(r => setTimeout(r, 10));
+            }
+        }
+        expect(parsed).toBeDefined();
+        sockPath = parsed!.socket;
+        token = parsed!.token;
+    });
+
+    afterEach(() => {
+        for (const d of subscriptions) { d.dispose(); }
+        bridgeTm?.dispose();
+        bridgeTm = undefined;
+        if (prevHome === undefined) { delete process.env.HOME; } else { process.env.HOME = prevHome; }
+        fs.rmSync(shortHome, { recursive: true, force: true });
+    });
+
+    it('authenticates valid token and returns { ok: true, result }', async () => {
+        const res = await sendNdjson(sockPath, [JSON.stringify({ token, op: 'list', args: {} }) + '\n']);
+        expect(res).toEqual({
+            ok: true,
+            result: [{ id: expect.any(String), name: 'Default Trace', active: true }],
+        });
+    });
+
+    it('rejects wrong token with Bad token.', async () => {
+        const res = await sendNdjson(sockPath, [JSON.stringify({ token: 'wrong-token', op: 'list', args: {} }) + '\n']);
+        expect(res).toEqual({ ok: false, error: 'Bad token.' });
+    });
+
+    it('rejects invalid JSON with Malformed request.', async () => {
+        const res = await sendNdjson(sockPath, ['{not-valid-json\n']);
+        expect(res).toEqual({ ok: false, error: 'Malformed request.' });
+    });
+
+    it('handles chunked NDJSON split across multiple socket.write calls', async () => {
+        const line = JSON.stringify({ token, op: 'list', args: {} }) + '\n';
+        const c1 = line.slice(0, 10);
+        const c2 = line.slice(10, 25);
+        const c3 = line.slice(25);
+        const res = await sendNdjson(sockPath, [c1, c2, c3]);
+        expect(res).toEqual({
+            ok: true,
+            result: [{ id: expect.any(String), name: 'Default Trace', active: true }],
+        });
+    });
+
+    it('dispose() removes <pid>.json and <pid>.sock', async () => {
+        expect(fs.existsSync(entryPath)).toBe(true);
+        if (process.platform !== 'win32') {
+            expect(fs.existsSync(sockPath)).toBe(true);
+        }
+
+        for (const d of subscriptions) { d.dispose(); }
+        subscriptions = [];
+
+        expect(fs.existsSync(entryPath)).toBe(false);
+        if (process.platform !== 'win32') {
+            expect(fs.existsSync(sockPath)).toBe(false);
+        }
+    });
+
+    it('rejects oversized requests exceeding MAX_REQ_BYTES with Request too large. and destroys socket', async () => {
+        const res = await new Promise<any>((resolve, reject) => {
+            const sock = net.connect(sockPath);
+            let out = '';
+            sock.setEncoding('utf8');
+            sock.on('error', () => { /* server destroyed socket after sending error */ });
+            sock.on('data', d => { out += d; });
+            sock.on('close', () => {
+                try { resolve(JSON.parse(out.trim())); } catch (e) { reject(new Error(`Unexpected close output: ${out}`)); }
+            });
+            sock.on('connect', () => {
+                // Send > 16 MiB without newline.
+                const chunk = 'a'.repeat(1024 * 1024);
+                let sent = 0;
+                const writeMore = () => {
+                    while (sent < 17 && !sock.destroyed) {
+                        sent++;
+                        if (!sock.write(chunk)) {
+                            sock.once('drain', writeMore);
+                            return;
+                        }
+                    }
+                };
+                writeMore();
+            });
+        });
+        expect(res).toEqual({ ok: false, error: 'Request too large.' });
+    });
+
+    it('dispose() destroys active zombie sockets immediately', async () => {
+        const zombie = net.connect(sockPath);
+        await new Promise<void>(resolve => zombie.on('connect', () => resolve()));
+        zombie.write('{"partial":'); // never sends newline
+
+        const closed = new Promise<void>(resolve => zombie.on('close', () => resolve()));
+        for (const d of subscriptions) { d.dispose(); }
+        subscriptions = [];
+
+        await expect(Promise.race([
+            closed.then(() => 'closed'),
+            new Promise<string>(r => setTimeout(() => r('timeout'), 500)),
+        ])).resolves.toBe('closed');
+    });
+
+    it('enforces 0o700 on RUN_DIR and 0o600 on socket file on POSIX', async () => {
+        if (process.platform === 'win32') { return; }
+        expect(fs.statSync(runDir).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(sockPath).mode & 0o777).toBe(0o600);
+    });
+});
+
+describe('serve() idle timeout & startBridge() hardening edge cases', () => {
+    it('reaps idle/zombie socket connections awaiting newline and clears timeout once handle() begins', async () => {
+        vi.resetModules();
+        const serverMod = await import('./server');
+        const dir = fs.mkdtempSync('/tmp/tn-idle-');
+        const sockFile = path.join(dir, 'idle.sock');
+        const slowTm = {
+            ensureReady: async () => { await new Promise(r => setTimeout(r, 120)); },
+            getTreeList: () => [{ id: 't1', name: 'Slow', active: true }],
+        } as any;
+        const srv = net.createServer(conn => serverMod.serve(conn, 'tok', slowTm, { idleTimeoutMs: 60, maxPreNewlineMs: 120 }));
+        await new Promise<void>(resolve => srv.listen(sockFile, resolve));
+        try {
+            // 1) Stalled pre-newline client is reaped at idleTimeoutMs.
+            const idleClient = net.connect(sockFile);
+            await new Promise<void>(resolve => idleClient.on('connect', resolve));
+            idleClient.write('{"partial":');
+            const idleClosed = new Promise<void>(resolve => idleClient.on('close', () => resolve()));
+            await expect(Promise.race([
+                idleClosed.then(() => 'closed'),
+                new Promise<string>(r => setTimeout(() => r('timeout'), 1000)),
+            ])).resolves.toBe('closed');
+
+            // 2) Slow-loris trickle without newline is reaped at maxPreNewlineMs.
+            const trickleClient = net.connect(sockFile);
+            trickleClient.on('error', () => { /* server closing mid-write → EPIPE is expected */ });
+            await new Promise<void>(resolve => trickleClient.on('connect', resolve));
+            const trickleClosed = new Promise<void>(resolve => trickleClient.on('close', () => resolve()));
+            const iv = setInterval(() => { if (!trickleClient.destroyed) { trickleClient.write(' '); } }, 20);
+            await expect(Promise.race([
+                trickleClosed.then(() => 'closed'),
+                new Promise<string>(r => setTimeout(() => r('timeout'), 1000)),
+            ])).resolves.toBe('closed');
+            clearInterval(iv);
+
+            // 3) Once newline arrives, idleTimeoutMs is cleared so slow handle() succeeds.
+            const res = await sendNdjson(sockFile, [JSON.stringify({ token: 'tok', op: 'list', args: {} }) + '\n']);
+            expect(res).toEqual({ ok: true, result: [{ id: 't1', name: 'Slow', active: true }] });
+        } finally {
+            srv.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('supports long HOME (>100 bytes) via fallback socket path, tightens loose RUN_DIR, and sanitizes shim host', async () => {
+        if (process.platform === 'win32') { return; }
+        const base = fs.mkdtempSync('/tmp/tn-long-');
+        const longHome = path.join(base, 'x'.repeat(100));
+        const preRunDir = path.join(longHome, '.tracenotes', 'run');
+        fs.mkdirSync(preRunDir, { recursive: true, mode: 0o755 });
+        fs.chmodSync(preRunDir, 0o755);
+
+        const prevHome = process.env.HOME;
+        process.env.HOME = longHome;
+        const subs: { dispose(): void }[] = [];
+        let tm: TraceManager | undefined;
+        try {
+            vi.resetModules();
+            const baseMock = await import('../test/vscodeMock');
+            vi.doMock('vscode', () => ({
+                ...baseMock,
+                env: { uriScheme: "cursor'; echo pwned #" },
+                commands: { registerCommand: () => ({ dispose() {} }) },
+                workspace: new Proxy(baseMock.workspace, {
+                    get(target, prop, receiver) {
+                        if (prop === 'onDidChangeWorkspaceFolders') { return () => ({ dispose() {} }); }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                }),
+            }));
+            const regMod = await import('./registry');
+            const serverMod = await import('./server');
+            const tmMod = await import('../traceManager');
+
+            const wsDir = path.join(base, 'ws');
+            fs.mkdirSync(wsDir, { recursive: true });
+            baseMock.config.projectId = 'long-home-proj';
+            baseMock.workspace.workspaceFolders = [{ uri: baseMock.Uri.file(wsDir), name: 'ws' }];
+
+            const state = new Map<string, unknown>();
+            tm = new tmMod.TraceManager({
+                subscriptions: [],
+                globalStorageUri: baseMock.Uri.file(path.join(base, 'global')),
+                storageUri: baseMock.Uri.file(path.join(base, 'storage')),
+                workspaceState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => { state.set(k, v); } },
+            } as any);
+            await tm.ensureReady();
+
+            serverMod.startBridge({ extensionPath: path.join(base, 'ext'), subscriptions: subs } as any, tm);
+
+            const entryFile = regMod.entryFile(process.pid, regMod.RUN_DIR);
+            const deadline = Date.now() + 3000;
+            let entry: any;
+            while (Date.now() < deadline) {
+                try { entry = JSON.parse(fs.readFileSync(entryFile, 'utf8')); break; } catch { await new Promise(r => setTimeout(r, 10)); }
+            }
+            expect(entry).toBeDefined();
+            expect(Buffer.byteLength(entry.socket, 'utf8')).toBeLessThan(100);
+            expect(fs.statSync(regMod.RUN_DIR).mode & 0o777).toBe(0o700);
+
+            const res = await sendNdjson(entry.socket, [JSON.stringify({ token: entry.token, op: 'list', args: {} }) + '\n']);
+            expect(res.ok).toBe(true);
+
+            // Check POSIX shim quotes TRACENOTES_HOST and sanitizes host.
+            const shims = fs.readdirSync(regMod.BIN_DIR);
+            expect(shims.every(s => !s.includes(';') && !s.includes(' '))).toBe(true);
+            const hostShim = shims.find(s => s.startsWith('tracenotes-'));
+            expect(hostShim).toBeDefined();
+            const shimBody = fs.readFileSync(path.join(regMod.BIN_DIR, hostShim!), 'utf8');
+            expect(shimBody).toMatch(/TRACENOTES_HOST='[a-zA-Z0-9._-]+'/);
+            expect(shimBody).not.toContain('echo pwned');
+
+            for (const d of subs) { d.dispose(); }
+            expect(fs.existsSync(entry.socket)).toBe(false);
+        } finally {
+            vi.doUnmock('vscode');
+            for (const d of subs) { try { d.dispose(); } catch {} }
+            tm?.dispose();
+            if (prevHome === undefined) { delete process.env.HOME; } else { process.env.HOME = prevHome; }
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    it('does not publish <pid>.json via register() before server.listen() finishes', async () => {
+        const shortHome = fs.mkdtempSync('/tmp/tn-prelisten-');
+        const prevHome = process.env.HOME;
+        process.env.HOME = shortHome;
+        const subs: { dispose(): void }[] = [];
+        let tm: TraceManager | undefined;
+        let triggerFolderChange: (() => void) | undefined;
+        let releaseListen: (() => void) | undefined;
+
+        try {
+            vi.resetModules();
+            const baseMock = await import('../test/vscodeMock');
+            vi.doMock('vscode', () => ({
+                ...baseMock,
+                env: { uriScheme: 'vscode' },
+                commands: { registerCommand: () => ({ dispose() {} }) },
+                workspace: new Proxy(baseMock.workspace, {
+                    get(target, prop, receiver) {
+                        if (prop === 'onDidChangeWorkspaceFolders') {
+                            return (fn: () => void) => { triggerFolderChange = fn; return { dispose() {} }; };
+                        }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                }),
+            }));
+            const netActual = await vi.importActual<typeof import('net')>('net');
+            vi.doMock('net', () => ({
+                ...netActual,
+                createServer: (...args: any[]) => {
+                    const srv = (netActual.createServer as any)(...args);
+                    const origListen = srv.listen.bind(srv);
+                    srv.listen = (sock: string, cb?: () => void) => {
+                        return origListen(sock, () => {
+                            releaseListen = cb;
+                        });
+                    };
+                    return srv;
+                },
+            }));
+
+            const regMod = await import('./registry');
+            const serverMod = await import('./server');
+            const tmMod = await import('../traceManager');
+
+            const wsDir = path.join(shortHome, 'ws');
+            fs.mkdirSync(wsDir, { recursive: true });
+            baseMock.config.projectId = 'prelisten-proj';
+            baseMock.workspace.workspaceFolders = [{ uri: baseMock.Uri.file(wsDir), name: 'ws' }];
+
+            const state = new Map<string, unknown>();
+            tm = new tmMod.TraceManager({
+                subscriptions: [],
+                globalStorageUri: baseMock.Uri.file(path.join(shortHome, 'global')),
+                storageUri: baseMock.Uri.file(path.join(shortHome, 'storage')),
+                workspaceState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => { state.set(k, v); } },
+            } as any);
+            await tm.ensureReady();
+
+            serverMod.startBridge({ extensionPath: path.join(shortHome, 'ext'), subscriptions: subs } as any, tm);
+
+            // Wait for underlying OS listen to bind, while holding back the callback.
+            const deadline = Date.now() + 2000;
+            while (!releaseListen && Date.now() < deadline) { await new Promise(r => setTimeout(r, 10)); }
+            expect(releaseListen).toBeDefined();
+
+            // Fire workspace folder change before listen callback completes.
+            triggerFolderChange?.();
+            await new Promise(r => setTimeout(r, 20));
+            const entryPath = regMod.entryFile(process.pid, regMod.RUN_DIR);
+            expect(fs.existsSync(entryPath)).toBe(false);
+
+            // Now complete listen callback; entry must be published.
+            releaseListen!();
+            expect(fs.existsSync(entryPath)).toBe(true);
+        } finally {
+            vi.doUnmock('net');
+            vi.doUnmock('vscode');
+            for (const d of subs) { try { d.dispose(); } catch {} }
+            tm?.dispose();
+            if (prevHome === undefined) { delete process.env.HOME; } else { process.env.HOME = prevHome; }
+            fs.rmSync(shortHome, { recursive: true, force: true });
+        }
+    });
+
+    it('startBridge catches EACCES/EPERM when deleting an unremovable socket so extension startup does not throw', async () => {
+        if (process.platform === 'win32' || process.getuid?.() === 0) { return; }
+        const lockedParent = fs.mkdtempSync(path.join(tmp, 'locked-sock-'));
+        const lockedSock = path.join(lockedParent, 'foreign.sock');
+        fs.writeFileSync(lockedSock, '');
+        fs.chmodSync(lockedParent, 0o500);
+
+        const shortHome = fs.mkdtempSync('/tmp/tn-eperm-');
+        const prevHome = process.env.HOME;
+        process.env.HOME = shortHome;
+        const subs: { dispose(): void }[] = [];
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        let tm: TraceManager | undefined;
+        try {
+            vi.resetModules();
+            const baseMock = await import('../test/vscodeMock');
+            vi.doMock('vscode', () => ({
+                ...baseMock,
+                env: { uriScheme: 'vscode' },
+                commands: { registerCommand: () => ({ dispose() {} }) },
+                workspace: new Proxy(baseMock.workspace, {
+                    get(target, prop, receiver) {
+                        if (prop === 'onDidChangeWorkspaceFolders') { return () => ({ dispose() {} }); }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                }),
+            }));
+            const regActual = await vi.importActual<typeof import('./registry')>('./registry');
+            vi.doMock('./registry', () => ({
+                ...regActual,
+                socketPathForPid: () => lockedSock,
+            }));
+            const serverMod = await import('./server');
+            const tmMod = await import('../traceManager');
+
+            const state = new Map<string, unknown>();
+            tm = new tmMod.TraceManager({
+                subscriptions: [],
+                globalStorageUri: baseMock.Uri.file(path.join(shortHome, 'global')),
+                storageUri: baseMock.Uri.file(path.join(shortHome, 'storage')),
+                workspaceState: { get: (k: string) => state.get(k), update: async (k: string, v: unknown) => { state.set(k, v); } },
+            } as any);
+            await tm.ensureReady();
+
+            expect(() => serverMod.startBridge({ extensionPath: path.join(shortHome, 'ext'), subscriptions: subs } as any, tm!)).not.toThrow();
+            expect(errSpy).toHaveBeenCalled();
+        } finally {
+            fs.chmodSync(lockedParent, 0o700);
+            vi.doUnmock('./registry');
+            vi.doUnmock('vscode');
+            errSpy.mockRestore();
+            for (const d of subs) { try { d.dispose(); } catch {} }
+            tm?.dispose();
+            if (prevHome === undefined) { delete process.env.HOME; } else { process.env.HOME = prevHome; }
+            fs.rmSync(shortHome, { recursive: true, force: true });
         }
     });
 });

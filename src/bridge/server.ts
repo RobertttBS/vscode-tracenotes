@@ -10,7 +10,7 @@ import { HIGHLIGHT_TO_TAG, HighlightColor, MAX_DEPTH, TracePoint, TraceTree } fr
 import { SearchNode, collectHighlightTargets, matchTrace as matchQuery, parseQuery } from '../webview/utils/search';
 import { colorCommand } from './colors';
 import { GUIDE } from './guide';
-import { BIN_DIR, RUN_DIR, SHIM_PATH, WindowEntry, entryFile, projectMatches, readEntries, removeEntry, shimPath, isAlive, sweepStale, writeAtomic } from './registry';
+import { BIN_DIR, RUN_DIR, SHIM_PATH, WindowEntry, entryFile, projectMatches, readEntries, removeEntry, sanitizeHost, shimPath, socketPathForPid, isAlive, sweepStale, writeAtomic } from './registry';
 
 /**
  * Lets external AI agents (Claude Code, Codex, Cursor, …) edit trace trees through the
@@ -24,9 +24,10 @@ export function startBridge(context: vscode.ExtensionContext, traceManager: Trac
     context.subscriptions.push(vscode.commands.registerCommand('tracenotes.setupAgents', () => setupAgents(context.extensionPath)));
     try {
         fs.mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+        if (process.platform !== 'win32') { fs.chmodSync(RUN_DIR, 0o700); }
         sweepStale();
         installShim(context.extensionPath, SHIM_PATH);
-        installShim(context.extensionPath, shimPath(host), host);
+        if (host) { installShim(context.extensionPath, shimPath(host), host); }
     } catch (err) {
         console.error('TraceNotes: AI bridge setup failed', err);
         return;
@@ -35,7 +36,7 @@ export function startBridge(context: vscode.ExtensionContext, traceManager: Trac
     const token = crypto.randomBytes(16).toString('hex');
     const socket = process.platform === 'win32'
         ? `\\\\.\\pipe\\tracenotes-${process.pid}-${token.slice(0, 8)}`
-        : path.join(RUN_DIR, `${process.pid}.sock`);
+        : socketPathForPid(process.pid);
     const entry = (): WindowEntry => ({
         pid: process.pid,
         socket,
@@ -44,9 +45,11 @@ export function startBridge(context: vscode.ExtensionContext, traceManager: Trac
         host,
         project,
     });
-    // A project lookup still in flight at dispose must not write the entry back.
+    // Only publish the registry entry once the socket is actually listening and not disposed.
     let disposed = false;
-    const register = () => { if (!disposed) { writeAtomic(entryFile(process.pid), JSON.stringify(entry()), 0o600); } };
+    let listening = false;
+    const sockets = new Set<net.Socket>();
+    const register = () => { if (!disposed && listening) { writeAtomic(entryFile(process.pid), JSON.stringify(entry()), 0o600); } };
     // The project ID resolves asynchronously and changes with "Set Project ID".
     let project: string | undefined;
     const syncProject = async () => {
@@ -54,15 +57,44 @@ export function startBridge(context: vscode.ExtensionContext, traceManager: Trac
         if (id !== project) { project = id; register(); }
     };
 
-    if (process.platform !== 'win32') { fs.rmSync(socket, { force: true }); }
-    const server = net.createServer(conn => serve(conn, token, traceManager));
+    const server = net.createServer(conn => {
+        sockets.add(conn);
+        conn.once('close', () => sockets.delete(conn));
+        serve(conn, token, traceManager);
+    });
     server.on('error', err => console.error('TraceNotes: AI bridge server error', err));
-    server.listen(socket, () => { register(); void syncProject(); });
+    try {
+        if (process.platform !== 'win32') { fs.rmSync(socket, { force: true }); }
+        server.listen(socket, () => {
+            if (disposed) {
+                if (server.listening) { server.close(); }
+                removeEntry(entry());
+                return;
+            }
+            if (process.platform !== 'win32') {
+                try { fs.chmodSync(socket, 0o600); } catch { /* socket already removed */ }
+            }
+            listening = true;
+            register();
+            void syncProject();
+        });
+    } catch (err) {
+        console.error('TraceNotes: AI bridge setup failed', err);
+        return;
+    }
 
     context.subscriptions.push(
         vscode.workspace.onDidChangeWorkspaceFolders(() => { register(); void syncProject(); }),
         traceManager.onDidChangeTraces(() => void syncProject()),
-        { dispose: () => { disposed = true; server.close(); removeEntry(entry()); } },
+        {
+            dispose: () => {
+                disposed = true;
+                for (const s of sockets) { s.destroy(); }
+                sockets.clear();
+                if (server.listening) { server.close(); }
+                removeEntry(entry());
+            },
+        },
     );
     syncAgentSkills(context.extensionPath);
 }
@@ -70,21 +102,73 @@ export function startBridge(context: vscode.ExtensionContext, traceManager: Trac
 // Requests run one at a time: handlers switch the active tree and await file reads.
 let queue: Promise<unknown> = Promise.resolve();
 
+export const MAX_REQ_BYTES = 16 * 1024 * 1024;
+const IDLE_TIMEOUT_MS = 15_000;
+const MAX_PRE_NEWLINE_MS = 60_000;
+
 /** One request per connection: a JSON line in, a JSON line out. */
-function serve(conn: net.Socket, token: string, tm: TraceManager): void {
+export function serve(
+    conn: net.Socket,
+    token: string,
+    tm: TraceManager,
+    opts: { idleTimeoutMs?: number; maxPreNewlineMs?: number; maxReqBytes?: number } = {},
+): void {
+    const idleTimeoutMs = opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+    const maxPreNewlineMs = opts.maxPreNewlineMs ?? MAX_PRE_NEWLINE_MS;
+    const maxReqBytes = opts.maxReqBytes ?? MAX_REQ_BYTES;
+
     let buf = '';
+    let bufBytes = 0;
     let handled = false;
-    conn.setEncoding('utf8');
-    conn.on('error', () => { /* client went away */ });
-    conn.on('data', chunk => {
-        if (handled) { return; }
-        buf += chunk;
-        const nl = buf.indexOf('\n');
-        if (nl < 0) { return; }
+
+    const preNewlineTimer = setTimeout(() => {
+        if (!handled) { conn.destroy(); }
+    }, maxPreNewlineMs);
+    preNewlineTimer.unref();
+
+    const rejectTooLarge = () => {
         handled = true;
-        const reply = (body: object) => conn.end(JSON.stringify(body) + '\n');
+        clearTimeout(preNewlineTimer);
+        conn.setTimeout(0);
+        conn.pause();
+        if (!conn.destroyed) {
+            conn.end(JSON.stringify({ ok: false, error: 'Request too large.' }) + '\n');
+            const reap = setTimeout(() => { if (!conn.destroyed) { conn.destroy(); } }, 200);
+            reap.unref();
+            conn.once('close', () => clearTimeout(reap));
+        }
+    };
+
+    conn.setEncoding('utf8');
+    conn.setTimeout(idleTimeoutMs, () => {
+        if (!handled) { conn.destroy(); }
+    });
+    conn.once('close', () => clearTimeout(preNewlineTimer));
+    conn.on('error', () => { /* client went away */ });
+    conn.on('data', (chunk: string | Buffer) => {
+        if (handled) { return; }
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        const nl = text.indexOf('\n');
+        if (nl < 0) {
+            bufBytes += Buffer.byteLength(text, 'utf8');
+            if (bufBytes > maxReqBytes) { return rejectTooLarge(); }
+            buf += text;
+            return;
+        }
+        const head = text.slice(0, nl);
+        if (bufBytes + Buffer.byteLength(head, 'utf8') > maxReqBytes) {
+            return rejectTooLarge();
+        }
+        buf += head;
+        handled = true;
+        clearTimeout(preNewlineTimer);
+        conn.setTimeout(0);
+
+        const reply = (body: object) => {
+            if (!conn.destroyed) { conn.end(JSON.stringify(body) + '\n'); }
+        };
         let req: { token?: string; op?: string; args?: Record<string, string | undefined> };
-        try { req = JSON.parse(buf.slice(0, nl)); } catch { return reply({ ok: false, error: 'Malformed request.' }); }
+        try { req = JSON.parse(buf); } catch { return reply({ ok: false, error: 'Malformed request.' }); }
         if (req.token !== token) { return reply({ ok: false, error: 'Bad token.' }); }
         const run = queue.then(() => handle(tm, req.op ?? '', req.args ?? {}));
         queue = run.catch(() => { /* reported below */ });
@@ -250,7 +334,7 @@ export async function handle(tm: TraceManager, op: string, a: Record<string, str
             const before = new Map<string, string>();
             const remember = (list: TracePoint[]) => list.forEach(t => { if (t.lineRange) { before.set(t.id, lineSpan(t.lineRange)); } remember(t.children ?? []); });
             remember(tree.traces);
-            await tm.validateActiveTreeBackground(); // re-anchor after outside edits
+            await tm.validateActiveTreeBackground(true); // re-anchor after outside edits
             const fresh = tm.getTreesReadonly().find(t => t.id === tree.id) ?? tree; // re-read after validation; a disk reload may have swapped it
             const { warnings } = await withWarnings({}, fresh.traces, before);
             return { tree: tree.name, warnings: warnings ?? [] };
@@ -265,7 +349,7 @@ export async function handle(tm: TraceManager, op: string, a: Record<string, str
                 all = treeOrActive(tm, a.tree);
                 if (!all) { throw new Error('No active trace tree.'); }
                 activate(tm, all);
-                await tm.validateActiveTreeBackground();
+                await tm.validateActiveTreeBackground(true);
                 validated.add(all.id);
                 list = [];
                 for (const t of tm.getAllFlat()) {
@@ -281,7 +365,7 @@ export async function handle(tm: TraceManager, op: string, a: Record<string, str
             for (const id of list) {
                 focusTreeOf(tm, id);
                 const treeId = tm.getActiveTreeData()!.id;
-                if (!a.lines && !validated.has(treeId)) { await tm.validateActiveTreeBackground(); validated.add(treeId); } // current lines, not stale ones
+                if (!a.lines && !validated.has(treeId)) { await tm.validateActiveTreeBackground(true); validated.add(treeId); } // current lines, not stale ones
                 const t = tm.findTraceById(id)!;
                 if (!t.filePath) { throw new Error(`Trace ${id} has no code.`); }
                 const doc = await vscode.workspace.openTextDocument(t.filePath);
@@ -330,7 +414,7 @@ export async function handle(tm: TraceManager, op: string, a: Record<string, str
             const t = tm.findTraceById(id)!;
             const body = t.note.split('\n').slice(1);
             tm.updateNote(id, [title, ...body].join('\n'));
-            return brief(t);
+            return brief(tm.findTraceById(id)!);
         }
         case 'move': {
             const id = need(a.id, 'trace id');
@@ -609,8 +693,9 @@ function describeTrace(t: TracePoint): object {
 }
 
 /** `code` for VS Code, else the editor's URI scheme (`cursor`, `vscode-insiders`, …). */
-function editorHost(): string {
-    return vscode.env.uriScheme === 'vscode' ? 'code' : vscode.env.uriScheme;
+function editorHost(): string | undefined {
+    const raw = vscode.env.uriScheme === 'vscode' ? 'code' : vscode.env.uriScheme;
+    return sanitizeHost(raw);
 }
 
 /**
@@ -622,11 +707,15 @@ function editorHost(): string {
 function installShim(extensionPath: string, file: string, host?: string): void {
     fs.mkdirSync(BIN_DIR, { recursive: true });
     const cli = path.join(extensionPath, 'dist', 'cli.js');
+    const safeHost = sanitizeHost(host);
     const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    if (process.platform === 'win32' && (/["\r\n]/.test(process.execPath) || /["\r\n]/.test(cli))) {
+        throw new Error('Unsafe executable or CLI path for Windows shim.');
+    }
     // setlocal: keep the variables out of the caller's cmd session.
     const content = process.platform === 'win32'
-        ? `@echo off\r\nsetlocal\r\nset ELECTRON_RUN_AS_NODE=1\r\nset TRACENOTES_HOST=${host ?? ''}\r\n"${process.execPath}" "${cli}" %*\r\n`
-        : `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 TRACENOTES_HOST=${host ?? ''} exec ${sh(process.execPath)} ${sh(cli)} "$@"\n`;
+        ? `@echo off\r\nsetlocal\r\nset ELECTRON_RUN_AS_NODE=1\r\nset TRACENOTES_HOST=${safeHost ?? ''}\r\n"${process.execPath}" "${cli}" %*\r\n`
+        : `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 TRACENOTES_HOST=${sh(safeHost ?? '')} exec ${sh(process.execPath)} ${sh(cli)} "$@"\n`;
     let current = '';
     try { current = fs.readFileSync(file, 'utf8'); } catch { /* first install */ }
     if (current !== content) { writeAtomic(file, content, 0o755); }
@@ -647,10 +736,24 @@ ${GUIDE}
 `;
 }
 
+function isSymlink(p: string): boolean {
+    try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; }
+}
+
+function isDir(p: string): boolean {
+    try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
 function writeIfChanged(file: string, text: string): void {
+    const skillDir = path.dirname(file);
+    const skillsDir = path.dirname(skillDir);
+    if (isSymlink(skillsDir) || isSymlink(skillDir) || isSymlink(file)) {
+        console.warn(`TraceNotes: skipping symlinked skill path ${file}`);
+        return;
+    }
     try { if (fs.readFileSync(file, 'utf8') === text) { return; } } catch { /* not written yet */ }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, text);
+    fs.mkdirSync(skillDir, { recursive: true });
+    writeAtomic(file, text, 0o644);
 }
 
 /**
@@ -666,7 +769,7 @@ function agentTargets(extensionPath: string, home = os.homedir()): AgentTarget[]
     };
     return ([['Claude Code', '.claude', 'generic'], ['Codex', '.codex', 'generic'], ['Cursor', '.cursor', 'cursor'],
         ['Antigravity', path.join('.gemini', 'config'), 'generic']] as const)
-        .filter(([, dir]) => fs.existsSync(path.join(home, dir)))
+        .filter(([, dir]) => isDir(path.join(home, dir)))
         .map(([name, dir, skill]) => {
             const file = path.join(home, dir, 'skills', 'tracenotes', 'SKILL.md');
             const write = () => {
