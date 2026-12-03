@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { TracePoint, TraceTree, MAX_DEPTH, HIGHLIGHT_TO_TAG, HighlightColor, NOTE_BLOCK_START, NOTE_BLOCK_END, unescapeNoteFence, ExtensionToWebviewMessage } from './types';
-import { FileStorageManager, mergeTrees } from './storage/FileStorageManager';
+import { FileStorageManager, mergeTrees, reId } from './storage/FileStorageManager';
 import { dedent } from './collector';
 import * as fs from 'fs';
 
@@ -591,6 +591,8 @@ export class TraceManager implements vscode.Disposable {
                 if (token.isCancellationRequested || gen !== this.treeGeneration) {
                     break;
                 }
+                // Removed or relocated by the user mid-run: not ours to report or re-bucket.
+                if (!this.traceIndex.get(this.fileIndexKey(originalFilePath))?.has(trace)) { continue; }
 
                 // Cross-file recovery rewrites filePath; keep traceIndex bucketed by it.
                 const filePathChanged = originalFilePath !== trace.filePath;
@@ -1039,13 +1041,12 @@ export class TraceManager implements vscode.Disposable {
      */
     private moveTraceInFileIndex(trace: TracePoint, oldUriStr: string, newUriStr: string): void {
         if (oldUriStr === newUriStr) { return; }
-
+        // Validation awaits before calling this; the trace may have been removed or
+        // its tree switched away meanwhile. Re-adding it would leave a ghost in traceIndex.
         const oldIndexList = this.traceIndex.get(oldUriStr);
-        if (oldIndexList) {
-            oldIndexList.delete(trace);
-            if (oldIndexList.size === 0) {
-                this.traceIndex.delete(oldUriStr);
-            }
+        if (!oldIndexList?.delete(trace)) { return; }
+        if (oldIndexList.size === 0) {
+            this.traceIndex.delete(oldUriStr);
         }
 
         let newIndexList = this.traceIndex.get(newUriStr);
@@ -1075,16 +1076,12 @@ export class TraceManager implements vscode.Disposable {
         const existingIds = new Set(this.trees.map(t => t.id));
         let firstImportedId: string | null = null;
         for (const tree of incoming) {
-            if (existingIds.has(tree.id)) {
-                const newId = crypto.randomUUID();
-                this.trees.push({ ...tree, id: newId });
-                existingIds.add(newId);
-                firstImportedId ??= newId;
-            } else {
-                this.trees.push(tree);
-                existingIds.add(tree.id);
-                firstImportedId ??= tree.id;
-            }
+            const id = existingIds.has(tree.id) ? crypto.randomUUID() : tree.id;
+            // Fresh trace ids: re-importing an export must not leave two trees sharing
+            // ids, or id lookups (CLI, positions file) hit the wrong copy.
+            this.trees.push({ ...tree, id, traces: reId(tree.traces) });
+            existingIds.add(id);
+            firstImportedId ??= id;
         }
         if (firstImportedId) {
             this.activeTreeId = firstImportedId;
@@ -1522,6 +1519,9 @@ export class TraceManager implements vscode.Disposable {
                 if (token.isCancellationRequested || document.version !== versionBefore) {
                     return { changed: stateChanged, stale: document.version !== versionBefore };
                 }
+                // Removed, relocated or tree switched while recovery awaited: the trace is no
+                // longer ours to write (it may sit on the undo stack or in another bucket).
+                if (!this.traceIndex.get(indexKey)?.has(trace)) { continue; }
                 if (!recovered && crossFile) { this.crossFileMisses.set(trace, Date.now()); }
 
                 if (recovered) {
@@ -1532,6 +1532,7 @@ export class TraceManager implements vscode.Disposable {
                         if (token.isCancellationRequested || document.version !== versionBefore) {
                             return { changed: stateChanged, stale: document.version !== versionBefore };
                         }
+                        if (!this.traceIndex.get(indexKey)?.has(trace)) { continue; }
                         targetDocAdapter = targetDoc.docAdapter;
                     }
                     this.crossFileMisses.delete(trace);
@@ -2410,11 +2411,16 @@ export class TraceManager implements vscode.Disposable {
     /**
      * Parse exported-format Markdown and append its traces to the active tree,
      * under `parentId` (null = tree root). Used by the AI bridge (`src/bridge/`).
+     * Rejects if the user switched trees while the Markdown was being parsed.
      */
     public async importTraces(markdown: string, parentId: string | null, beside?: { id: string; after: boolean }): Promise<TracePoint[]> {
+        const treeId = this.activeTreeId;
         // Parse first: no awaits after the parent lookup, so the tree can't change under it.
         const traces = await this.parseMarkdown(markdown);
         if (!this.getActiveTree()) { throw new Error('No active trace tree.'); }
+        if (this.activeTreeId !== treeId) {
+            throw new Error('The active trace tree changed while the Markdown was being read; nothing was added. Run the command again.');
+        }
         if (beside) {
             const p = this.parentIdMap.get(beside.id);
             if (p === undefined) { throw new Error(`Trace ${beside.id} not found in the active tree.`); }
@@ -2865,11 +2871,15 @@ export class TraceManager implements vscode.Disposable {
 
             const uri = vscode.Uri.file(trace.filePath);
             const cacheKey = this.fileIndexKey(trace.filePath);
+            // Background runs await between reads; if the trace was removed, relocated or its
+            // tree switched away meanwhile, leave it untouched (it may sit on the undo stack).
+            const gone = () => !!token?.isCancellationRequested ||
+                (background && !this.traceIndex.get(cacheKey)?.has(trace));
             if (!docAdapterCache?.has(cacheKey)) {
                 try {
                     await vscode.workspace.fs.stat(uri);
                 } catch {
-                    if (token?.isCancellationRequested) { return trace; }
+                    if (gone()) { return trace; }
                     console.warn('Trace validation skipped missing file:', trace.filePath);
                     docAdapterCache?.set(cacheKey, undefined);
                     trace.orphaned = true;
@@ -2877,10 +2887,10 @@ export class TraceManager implements vscode.Disposable {
                     return trace;
                 }
             }
-            if (token?.isCancellationRequested) { return trace; }
+            if (gone()) { return trace; }
 
             const res = await this.getDocAdapter(uri, background, docAdapterCache);
-            if (token?.isCancellationRequested) { return trace; }
+            if (gone()) { return trace; }
             const docAdapter = res.docAdapter;
             const newlyOpened = res.newlyOpened;
             
@@ -2892,7 +2902,7 @@ export class TraceManager implements vscode.Disposable {
 
             const versionBefore = (docAdapter as { version?: number }).version;
             const isCancelledOrStale = () =>
-                !!token?.isCancellationRequested ||
+                gone() ||
                 (background && versionBefore !== undefined && (docAdapter as { version?: number }).version !== versionBefore);
 
             if (newlyOpened) {

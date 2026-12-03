@@ -515,7 +515,8 @@ export function mergeTrees(target: TraceTree[], incoming: TraceTree[], label: st
     return merged;
 }
 
-function reId(traces: TracePoint[]): TracePoint[] {
+/** Copies of `traces` (and their children) with fresh ids. */
+export function reId(traces: TracePoint[]): TracePoint[] {
     return traces.map(t => ({ ...t, id: crypto.randomUUID(), children: t.children && reId(t.children) }));
 }
 

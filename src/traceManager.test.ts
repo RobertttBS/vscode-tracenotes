@@ -334,6 +334,22 @@ describe('TraceManager groups', () => {
         const tooDeep = Array.from({ length: MAX_DEPTH + 1 }, (_, d) => `${'#'.repeat(d + 2)} L${d}`).join('\n\n');
         await expect(m.importTraces(tooDeep, null)).rejects.toThrow(/maximum nesting depth/);
     });
+
+    it('importTraces adds nothing when the user switched trees while it parsed', async () => {
+        const m = await makeManager();
+        const first = m.getActiveTreeData()!.id;
+        m.createTree('Second');
+        const second = m.getActiveTreeData()!.id;
+        m.switchTree(first);
+
+        const pending = m.importTraces('## x\n', null);
+        m.switchTree(second); // parseMarkdown is still awaiting
+        await expect(pending).rejects.toThrow(/active trace tree changed/);
+        expect(m.getAll()).toEqual([]);
+        m.switchTree(first);
+        expect(m.getAll()).toEqual([]);
+        expectIndexConsistent(m);
+    });
 });
 
 // ── Trees ────────────────────────────────────────────────────────
@@ -379,6 +395,22 @@ describe('TraceManager trees', () => {
         expect(names(m.getAll())).toEqual(['theirs']);
         m.switchTree(original.id);
         expect(names(m.getAll())).toEqual(['mine']);
+        expectIndexConsistent(m);
+    });
+
+    it('importAllTrees gives imported traces fresh ids, so re-importing an export never duplicates them', async () => {
+        const m = await makeManager();
+        const g = note('g');
+        m.add(g);
+        m.enterGroup(g.id);
+        m.add(note('kid'));
+
+        await m.importAllTrees(m.getAllTrees()); // export → import into the same window
+        const ids = m.getAllTrees().flatMap(t => m.getAllFlat(t.traces).map(x => x.id));
+        expect(ids).toHaveLength(4);
+        expect(new Set(ids).size).toBe(4);
+        expect(names(m.getAll())).toEqual(['g']);
+        expect(names(m.getAll()[0].children!)).toEqual(['kid']);
         expectIndexConsistent(m);
     });
 
@@ -542,6 +574,48 @@ describe('TraceManager anchoring', () => {
         expect(t).toMatchObject({ filePath: b, orphaned: false, lineRange: [1, 1] });
         expect(m.getTracesForFile(a)).toEqual([]);
         expect(m.getTracesForFile(b)).toEqual([t]);
+        expectIndexConsistent(m);
+    });
+
+    it('a trace removed during cross-file recovery does not come back into traceIndex', async () => {
+        const root = workspace.workspaceFolders![0].uri.fsPath;
+        const [a, b] = [path.join(root, 'a.ts'), path.join(root, 'b.ts')];
+        fs.writeFileSync(a, 'nothing here anymore\n');
+        fs.writeFileSync(b, '// moved\n' + SNIPPET + '\n');
+        const { m, t } = await managerWithTrace(a);
+        const findFiles = workspace.findFiles;
+        // The user deletes the card while the workspace search is in flight.
+        workspace.findFiles = (async () => { m.remove(t.id); return [Uri.file(b)]; }) as typeof findFiles;
+        try {
+            await m.validateDocumentNow(makeDoc(a, 'nothing here anymore\n', 2));
+        } finally {
+            workspace.findFiles = findFiles;
+        }
+        expect(m.getTracesForFile(b)).toEqual([]);
+        expectIndexConsistent(m);
+    });
+
+    it.each([
+        ['validateDocumentNow', (m: TraceManager, a: string) => m.validateDocumentNow(makeDoc(a, 'nothing here anymore\n', 2))],
+        ['validateActiveTreeBackground', (m: TraceManager) => m.validateActiveTreeBackground(true)],
+    ])('%s does not overwrite a trace the user relocated during cross-file recovery', async (_name, run) => {
+        const root = workspace.workspaceFolders![0].uri.fsPath;
+        const [a, b, c] = [path.join(root, 'a.ts'), path.join(root, 'b.ts'), path.join(root, 'c.ts')];
+        fs.writeFileSync(a, 'nothing here anymore\n');
+        fs.writeFileSync(b, '// moved\n' + SNIPPET + '\n');
+        const { m, t } = await managerWithTrace(a);
+        const findFiles = workspace.findFiles;
+        workspace.findFiles = (async () => {
+            m.relocateTrace(t.id, makeDoc(c, 'let moved = true;\n'), { start: new Position(0, 0), end: new Position(0, 17) } as any);
+            return [Uri.file(b)];
+        }) as typeof findFiles;
+        try {
+            await run(m, a);
+        } finally {
+            workspace.findFiles = findFiles;
+        }
+        expect(t).toMatchObject({ filePath: c, content: 'let moved = true;', rangeOffset: [0, 17] });
+        expect(m.getTracesForFile(c)).toEqual([t]);
         expectIndexConsistent(m);
     });
 
