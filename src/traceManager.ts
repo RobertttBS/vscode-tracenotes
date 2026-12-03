@@ -122,7 +122,7 @@ export class TraceManager implements vscode.Disposable {
     private crossFileMisses = new WeakMap<TracePoint, number>();
     // Cache of fuzzy-verified live slices so subsequent passes skip re-running Tier C DP
     // when the live slice at rangeOffset is unchanged (without mutating trace.content).
-    private fuzzyVerifiedCache = new WeakMap<TracePoint, { version: number; verifiedText: string }>();
+    private fuzzyVerifiedCache = new WeakMap<TracePoint, string>();
     private static readonly CROSS_FILE_RETRY_MS = 30_000;
 
     // Initialization readiness
@@ -1232,9 +1232,9 @@ export class TraceManager implements vscode.Disposable {
             this.treeValidationCts!.cancel();
         }
         const activeNowCts = this.inFlightValidationCts.get(docUriStr);
-        const cancelledNowValidation = !!activeNowCts && !activeNowCts.token.isCancellationRequested;
-        if (activeNowCts) {
-            activeNowCts.cancel();
+        const cancelledNowValidation = event.contentChanges.length > 0 && !!activeNowCts && !activeNowCts.token.isCancellationRequested;
+        if (cancelledNowValidation) {
+            activeNowCts!.cancel();
         }
 
         // Sort traces by offset once; enables early break and single right-side sweep per change
@@ -1351,6 +1351,8 @@ export class TraceManager implements vscode.Disposable {
 
         const startTime = Date.now();
         let stateChanged = false;
+        // Re-added after the loop: a key deleted then set mid-iteration is revisited in this same pass.
+        const staleDocs: Array<[string, { uri: vscode.Uri; version: number }]> = [];
         const fileTextCache = new Map<string, string | null>();
         const findFilesCache = new Map<string, vscode.Uri[]>();
 
@@ -1400,13 +1402,14 @@ export class TraceManager implements vscode.Disposable {
             if (token.isCancellationRequested || result.stale) {
                 // Cancelled or edited mid-document: put it back for the latest version,
                 // or its remaining traces wait for the next edit or tab switch.
-                if (!this.pendingValidationDocs.has(uri)) {
-                    this.pendingValidationDocs.set(uri, { uri: document.uri, version: document.version });
+                const entry: [string, { uri: vscode.Uri; version: number }] = [uri, { uri: document.uri, version: document.version }];
+                if (token.isCancellationRequested) {
+                    if (!this.pendingValidationDocs.has(uri)) { this.pendingValidationDocs.set(...entry); }
+                    break;
                 }
-                if (!token.isCancellationRequested && !this.validationDebounceTimer) {
-                    this.scheduleValidationTimer();
-                }
-                if (token.isCancellationRequested) break;
+                // Rescheduling here would cancel `token` and strand the rest of the queue;
+                // defer it until this pass ends.
+                staleDocs.push(entry);
                 continue;
             }
             if (result.remainingTraces?.length) {
@@ -1423,6 +1426,13 @@ export class TraceManager implements vscode.Disposable {
         if (stateChanged) {
             this.persistPositions();
             this._onDidChangeTraces.fire();
+        }
+
+        for (const [uri, data] of staleDocs) {
+            if (!this.pendingValidationDocs.has(uri)) { this.pendingValidationDocs.set(uri, data); }
+        }
+        if (staleDocs.length && !token.isCancellationRequested && !this.validationDebounceTimer) {
+            this.scheduleValidationTimer();
         }
 
         // Final catch-all for clean ending inside the loop if it finishes
@@ -1487,12 +1497,8 @@ export class TraceManager implements vscode.Disposable {
             }
 
             const fuzzyCached = !outOfRange ? this.fuzzyVerifiedCache.get(trace) : undefined;
-            const fuzzyMatches = fuzzyCached !== undefined && currentContent === fuzzyCached.verifiedText;
+            const fuzzyMatches = fuzzyCached !== undefined && currentContent === fuzzyCached;
             const inPlaceMatches = !outOfRange && (this.contentMatches(currentContent, trace.content) || fuzzyMatches);
-
-            if (fuzzyMatches && fuzzyCached) {
-                fuzzyCached.version = document.version;
-            }
 
             if (!inPlaceMatches) {
                 this.fuzzyVerifiedCache.delete(trace);
@@ -1550,7 +1556,7 @@ export class TraceManager implements vscode.Disposable {
                         verifiedText = document.getText(new vscode.Range(rStart, rEnd));
                     }
                     if (verifiedText && !this.contentMatches(verifiedText, trace.content)) {
-                        this.fuzzyVerifiedCache.set(trace, { version: document.version, verifiedText });
+                        this.fuzzyVerifiedCache.set(trace, verifiedText);
                     }
                     if (trace.orphaned) {
                         trace.orphaned = false;
@@ -2924,7 +2930,7 @@ export class TraceManager implements vscode.Disposable {
                     const rStart = docAdapter.positionAt(sOff);
                     const rEnd = docAdapter.positionAt(eOff);
                     const liveSlice = docAdapter.getText(new vscode.Range(rStart, rEnd));
-                    if (liveSlice === fuzzyCached.verifiedText) {
+                    if (liveSlice === fuzzyCached) {
                         trace.lineRange = [rStart.line, rEnd.line];
                         trace.orphaned = false;
                         return trace;
@@ -2984,7 +2990,7 @@ export class TraceManager implements vscode.Disposable {
                 trace.lineRange = [rStart.line, rEnd.line];
                 const verifiedText = targetDocAdapter.getText(new vscode.Range(rStart, rEnd));
                 if (verifiedText && !this.contentMatches(verifiedText, trace.content)) {
-                    this.fuzzyVerifiedCache.set(trace, { version: (targetDocAdapter as { version?: number }).version ?? 0, verifiedText });
+                    this.fuzzyVerifiedCache.set(trace, verifiedText);
                 }
                 trace.orphaned = false;
                 return trace;

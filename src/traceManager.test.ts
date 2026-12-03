@@ -5,7 +5,7 @@ vi.mock('vscode', () => import('./test/vscodeMock'));
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Uri, Position, workspace, config, makeDoc } from './test/vscodeMock';
+import { Uri, Position, workspace, config, makeDoc, CancellationTokenSource } from './test/vscodeMock';
 import { TraceManager } from './traceManager';
 import { resolveProjectId } from './storage/projectId';
 import { MAX_DEPTH, type TracePoint } from './types';
@@ -610,6 +610,32 @@ describe('TraceManager anchoring', () => {
         } finally {
             m.dispose();
             workspace.textDocuments = [];
+            vi.useRealTimers();
+        }
+    });
+
+    it('processValidationQueue: a stale doc is not rerun in the same pass and the rest of the queue still runs', async () => {
+        vi.useFakeTimers();
+        const m = await makeManager();
+        const dir = workspace.workspaceFolders![0].uri.fsPath;
+        const a = makeDoc(path.join(dir, 'qa.ts'), CODE, 1);
+        const b = makeDoc(path.join(dir, 'qb.ts'), CODE, 1);
+        workspace.textDocuments = [a, b];
+        const calls: string[] = [];
+        (m as any).validateDocumentTraces = async (doc: any) => {
+            calls.push(doc.uri.toString());
+            return { changed: false, stale: doc === a && calls.length === 1 };
+        };
+        const pending: Map<string, any> = (m as any).pendingValidationDocs;
+        pending.set(a.uri.toString(), { uri: a.uri, version: 1 });
+        pending.set(b.uri.toString(), { uri: b.uri, version: 1 });
+        try {
+            await (m as any).processValidationQueue(new CancellationTokenSource().token);
+            expect(calls).toEqual([a.uri.toString(), b.uri.toString()]);
+            expect([...pending.keys()]).toEqual([a.uri.toString()]);
+            expect((m as any).validationDebounceTimer).toBeDefined();
+        } finally {
+            m.dispose();
             vi.useRealTimers();
         }
     });

@@ -168,7 +168,9 @@ export function serve(
             if (!conn.destroyed) { conn.end(JSON.stringify(body) + '\n'); }
         };
         let req: { token?: string; op?: string; args?: Record<string, string | undefined> };
-        try { req = JSON.parse(buf); } catch { return reply({ ok: false, error: 'Malformed request.' }); }
+        const line = buf;
+        buf = ''; // don't pin up to MAX_REQ_BYTES in this closure while handle() runs
+        try { req = JSON.parse(line); } catch { return reply({ ok: false, error: 'Malformed request.' }); }
         if (req.token !== token) { return reply({ ok: false, error: 'Bad token.' }); }
         const run = queue.then(() => handle(tm, req.op ?? '', req.args ?? {}));
         queue = run.catch(() => { /* reported below */ });

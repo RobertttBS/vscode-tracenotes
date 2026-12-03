@@ -123,6 +123,27 @@ describe('writeAtomic & removeEntry', () => {
         }
     });
 
+    it('removeEntry removes the empty /tmp/tn-XXXXXX mkdtemp dir but never the shared /tmp/tn-<uid>', () => {
+        if (process.platform === 'win32') { return; }
+        const run = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-run-'));
+        const unique = fs.mkdtempSync('/tmp/tn-');
+        const shared = `/tmp/tn-${process.getuid?.() ?? 'u'}`;
+        const madeShared = !fs.existsSync(shared);
+        try {
+            fs.writeFileSync(path.join(unique, '1-abcd.sock'), '');
+            removeEntry({ pid: 1, socket: path.join(unique, '1-abcd.sock'), token: 't', folders: [] }, run);
+            expect(fs.existsSync(unique)).toBe(false);
+
+            fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
+            removeEntry({ pid: 2, socket: path.join(shared, 'gone-2.sock'), token: 't', folders: [] }, run);
+            expect(fs.existsSync(shared)).toBe(true);
+        } finally {
+            fs.rmSync(run, { recursive: true, force: true });
+            fs.rmSync(unique, { recursive: true, force: true });
+            if (madeShared) { try { fs.rmdirSync(shared); } catch { /* now in use */ } }
+        }
+    });
+
     it('writeAtomic refuses to follow a pre-planted predictable .tmp symlink', () => {
         if (process.platform === 'win32') { return; }
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-symlink-tmp-'));

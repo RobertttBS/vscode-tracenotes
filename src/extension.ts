@@ -430,6 +430,13 @@ export function activate(context: vscode.ExtensionContext) {
     // Re-apply decorations after edits so VS Code's automatic range expansion
     // doesn't leak gutter icons / highlights to newly typed lines.
     let decorationDebounce: ReturnType<typeof setTimeout> | undefined;
+    // All visible editors: a split view of the same file, or a pending 50 ms repaint
+    // this timer replaced, must not be left stale.
+    const repaintVisible = () => {
+        for (const editor of vscode.window.visibleTextEditors) {
+            updateDecorations(editor, traceManager.getActiveChildren(), traceManager.getTracesForFile(editor.document.uri.fsPath));
+        }
+    };
     context.subscriptions.push(
         vscode.workspace.onDidChangeTextDocument((event) => {
             // Keep traces in sync with document changes
@@ -457,9 +464,7 @@ export function activate(context: vscode.ExtensionContext) {
                 if (!affectsAnyTrace) { return; }
 
                 if (decorationDebounce) { clearTimeout(decorationDebounce); }
-                decorationDebounce = setTimeout(() => {
-                    updateDecorations(editor, traceManager.getActiveChildren(), traceManager.getTracesForFile(editor.document.uri.fsPath));
-                }, 100);
+                decorationDebounce = setTimeout(repaintVisible, 100);
             }
         }),
     );
@@ -523,11 +528,7 @@ export function activate(context: vscode.ExtensionContext) {
             // Shares decorationDebounce with onDidChangeTextDocument (100 ms); this 50 ms
             // timeout coalesces burst repaints from validation and takes precedence when both fire.
             if (decorationDebounce) { clearTimeout(decorationDebounce); }
-            decorationDebounce = setTimeout(() => {
-                for (const editor of vscode.window.visibleTextEditors) {
-                    updateDecorations(editor, traceManager.getActiveChildren(), traceManager.getTracesForFile(editor.document.uri.fsPath));
-                }
-            }, 50);
+            decorationDebounce = setTimeout(repaintVisible, 50);
 
             // Extract optional focusId carried by addEmptyTrace
             const focusId = (eventPayload && typeof eventPayload === 'object' && 'focusId' in eventPayload)

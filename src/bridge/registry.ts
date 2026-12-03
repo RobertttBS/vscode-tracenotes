@@ -59,6 +59,11 @@ export function removeEntry(entry: WindowEntry, dir = RUN_DIR): void {
     try { fs.rmSync(entryFile(entry.pid, dir), { force: true }); } catch { /* best-effort cleanup */ }
     if (process.platform !== 'win32') {
         try { fs.rmSync(entry.socket, { force: true }); } catch { /* foreign /tmp file or unreadable */ }
+        // socketPathForPid's mkdtemp fallback dir; rmdir only succeeds once it's empty.
+        const parent = path.dirname(entry.socket);
+        if (path.dirname(parent) === '/tmp' && path.basename(parent).startsWith('tn-') && parent !== `/tmp/tn-${process.getuid?.() ?? 'u'}`) {
+            try { fs.rmdirSync(parent); } catch { /* not empty or not ours */ }
+        }
     }
 }
 
@@ -150,12 +155,14 @@ export function socketPathForPid(pid: number, runDir = RUN_DIR): string {
         const tmpSock = path.join(fallbackDir, shortName);
         if (Buffer.byteLength(tmpSock, 'utf8') < 100) { return tmpSock; }
     }
+    let uniqueDir: string | undefined;
     try {
-        const uniqueDir = fs.mkdtempSync('/tmp/tn-');
+        uniqueDir = fs.mkdtempSync('/tmp/tn-');
         fs.chmodSync(uniqueDir, 0o700);
         const uniqueSock = path.join(uniqueDir, shortName);
         if (Buffer.byteLength(uniqueSock, 'utf8') < 100) { return uniqueSock; }
     } catch { /* fall through */ }
+    if (uniqueDir) { try { fs.rmdirSync(uniqueDir); } catch { /* best-effort */ } }
     return path.join('/tmp', `tn-${uid}-${shortName}`);
 }
 

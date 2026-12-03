@@ -386,10 +386,19 @@ export class FileStorageManager {
         while (Date.now() < deadline) {
             try {
                 const fh = await fsp.open(lockPath, 'wx');
+                let writeErr: unknown;
                 try {
                     await fh.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now(), nonce }), 'utf8');
+                } catch (err) {
+                    writeErr = err;
                 } finally {
-                    await fh.close();
+                    // A close error (deferred ENOSPC flush) must still reach the unlink below.
+                    try { await fh.close(); } catch (closeErr) { writeErr ??= closeErr; }
+                }
+                if (writeErr) {
+                    // Don't leave an empty lock that other windows treat as held.
+                    await fsp.unlink(lockPath).catch(() => {});
+                    throw writeErr;
                 }
                 acquired = true;
                 break;

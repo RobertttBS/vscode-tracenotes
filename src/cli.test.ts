@@ -305,6 +305,35 @@ describe('cli.ts send() window matching & stale retry safety', () => {
         }
     });
 
+    it('surfaces the real reset error when the only live window resets twice', async () => {
+        vi.resetModules();
+        const ws = path.join(home, 'app');
+        fs.mkdirSync(ws, { recursive: true });
+        process.chdir(ws);
+        fs.writeFileSync(path.join(runDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, socket: path.join(home, 'live.sock'), token: 't', folders: [ws] }));
+
+        vi.doMock('net', () => ({
+            connect: () => {
+                const s = new EventEmitter() as any;
+                s.setEncoding = () => {};
+                s.setTimeout = () => {};
+                s.write = () => {};
+                s.destroy = () => {};
+                queueMicrotask(() => s.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' })));
+                return s;
+            },
+        }));
+
+        try {
+            const cli = await import('./cli');
+            const err: any = await cli.send('list', {}).catch(e => e);
+            expect(err.code).toBe('ECONNRESET');
+            expect(String(err.message)).not.toMatch(/window.*is open/i);
+        } finally {
+            vi.doUnmock('net');
+        }
+    });
+
     it('filters windows by TRACENOTES_HOST and supports anyWindow for --project / projects', async () => {
         vi.resetModules();
         const ws = path.join(home, 'proj');

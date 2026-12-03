@@ -1640,8 +1640,11 @@ function runTests() {
         let capturedToken: any;
         (localMgr as any).recoverTracePoints = async (_d: any, _c: any, _e: any, _u: any, token: any) => {
             capturedToken = token;
-            // Edit triggers cancellation
+            // Save / dirty-flag events (no content changes) must not cancel
             localMgr.handleTextDocumentChange({ document: doc, contentChanges: [] } as any);
+            assert.strictEqual(token.isCancellationRequested, false, "a save event must not cancel validateDocumentNow");
+            // Edit triggers cancellation
+            localMgr.handleTextDocumentChange({ document: doc, contentChanges: [{ rangeOffset: 9, rangeLength: 0, text: 'x' }] } as any);
             return null;
         };
         try {

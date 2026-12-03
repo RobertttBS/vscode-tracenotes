@@ -105,10 +105,12 @@ export async function send(op: string, args: Record<string, string | undefined>,
     const editor = host ? ({ code: 'VS Code', cursor: 'Cursor', antigravity: 'Antigravity' } as Record<string, string>)[host] ?? host : 'editor';
     let entries = readEntries();
     const retried = new Set<WindowEntry>();
+    let liveErr: unknown; // last error from a live window dropped after its retry
     for (;;) {
         const mine = entries.filter(e => !host || e.host === host);
         const named = (exact: boolean) => mine.find(e => e.project && args.project && (exact ? e.project === args.project : projectMatches(e.project, args.project)));
         const entry = (anyWindow ? named(true) ?? named(false) : undefined) ?? pickEntry(entries, process.cwd(), host) ?? (anyWindow ? mine[0] : undefined);
+        if (!entry && liveErr) { throw liveErr; }
         if (!entry && anyWindow) { throw new Error(`No ${editor} window with TraceNotes is open. Open any project in ${host ? editor : 'VS Code, Cursor or Antigravity'} and retry.`); }
         if (!entry) {
             throw new Error(`No ${editor} window with TraceNotes has ${process.cwd()} open. Open the project in ${host ? editor : 'VS Code, Cursor or Antigravity'} and retry.`);
@@ -132,6 +134,8 @@ export async function send(op: string, args: Record<string, string | undefined>,
             } else if (!retried.has(entry)) {
                 retried.add(entry);
                 continue;
+            } else {
+                liveErr = e;
             }
             entries = entries.filter(x => x !== entry);
         }
