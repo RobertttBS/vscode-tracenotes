@@ -19,6 +19,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import TraceCard from './TraceCard';
 import { postMessage } from '../utils/messaging';
+import { keepCentered } from '../utils/keepCentered';
 import { useWebviewState } from '../hooks/useWebviewState';
 import { VSCodeThemeProvider } from '../hooks/useVSCodeTheme';
 import {
@@ -314,15 +315,22 @@ const StoryboardContent: React.FC = () => {
 
     const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
+    const stopKeepCenteredRef = useRef<(() => void) | null>(null);
+
     const scrollToCard = useCallback((id: string) => {
+        stopKeepCenteredRef.current?.();
+        stopKeepCenteredRef.current = null;
         const el = document.getElementById(`trace-card-${id}`);
         if (!el) { return; }
         const dist = Math.abs(el.getBoundingClientRect().top);
-        el.scrollIntoView({
-            behavior: dist > 1500 ? 'instant' : 'smooth',
-            block: 'center',
-        });
+        const behavior: ScrollBehavior = dist > 1500 ? 'instant' : 'smooth';
+        el.scrollIntoView({ behavior, block: 'center' });
+        // Cards above the target are lazy placeholders that grow once they
+        // scroll into view, pushing the target off-centre; re-centre until settled.
+        stopKeepCenteredRef.current = keepCentered(el, el.parentElement, behavior);
     }, []);
+
+    useEffect(() => () => { stopKeepCenteredRef.current?.(); }, []);
 
     // Storyboard owns the sole extension→webview message subscription.
     useEffect(() => {
