@@ -130,6 +130,8 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
     const searchQueryRef = useRef(searchQuery);
     searchQueryRef.current = searchQuery;
     const searchInputRef = useRef<HTMLInputElement>(null);
+    // Tree view to restore when the search is cleared
+    const treeViewRef = useRef<{ x: number; y: number; scale: number } | null>(null);
 
     const parsedQuery = useMemo(() => {
         const q = searchQuery.trim();
@@ -262,24 +264,35 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         searchInputRef.current?.focus();
     }, []);
 
-    // Apply transform imperatively on mount and when returning from search mode so React
-    // re-renders (e.g. focusedId / traces updates) never clobber the user's pan/zoom.
+    // Search results share the tree's canvas. Each new query starts centred under the
+    // search bar at the current scale; clearing it restores the tree's pan and scale.
     useLayoutEffect(() => {
-        if (filteredCards === null) {
-            applyTransform();
+        if (parsedQuery) {
+            treeViewRef.current ??= { ...panRef.current, scale: scaleRef.current };
+            updateDimCache();
+            const { vw, canvasW } = dimCacheRef.current;
+            panRef.current = { x: (vw - canvasW * scaleRef.current) / 2, y: 60 };
+        } else if (treeViewRef.current) {
+            const { x, y, scale } = treeViewRef.current;
+            panRef.current = { x, y };
+            scaleRef.current = scale;
+            treeViewRef.current = null;
         }
-    }, [filteredCards, applyTransform]);
+    }, [parsedQuery, updateDimCache]);
 
-    // Refresh dimension cache when returning from search mode or when traces change while open
+    // Apply transform imperatively so React re-renders (e.g. focusedId / traces updates)
+    // never clobber the user's pan/zoom. Declared after the effect above on purpose.
+    useLayoutEffect(() => {
+        applyTransform();
+    }, [parsedQuery, filteredCards, applyTransform]);
+
+    // Refresh dimension cache when the canvas content changes
     useEffect(() => {
-        if (filteredCards === null) {
-            const raf = requestAnimationFrame(() => updateDimCache());
-            return () => cancelAnimationFrame(raf);
-        }
+        const raf = requestAnimationFrame(() => updateDimCache());
+        return () => cancelAnimationFrame(raf);
     }, [filteredCards, traces, updateDimCache]);
 
     const handleWheel = useCallback((e: React.WheelEvent) => {
-        if (filteredCards !== null) { return; }
         e.preventDefault();
         if (e.ctrlKey || e.metaKey) {
             // Zoom toward cursor position
@@ -298,11 +311,10 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
             panRef.current.y -= e.deltaY;
         }
         scheduleDraw();
-    }, [scheduleDraw, filteredCards]);
+    }, [scheduleDraw]);
 
     const handleMouseDown = useCallback((e: React.MouseEvent) => {
         // Only initiate drag on the overlay background, not on cards or search UI
-        if (filteredCards !== null) { return; }
         if ((e.target as HTMLElement).closest('.float-card')) { return; }
         // Suppress Windows browser auto-scroll mode triggered by middle mouse button
         if (e.button === 1) { e.preventDefault(); }
@@ -316,16 +328,16 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         if (overlayRef.current) {
             overlayRef.current.classList.add('dragging');
         }
-    }, [filteredCards]);
+    }, []);
 
     const handleMouseMove = useCallback((e: React.MouseEvent) => {
-        if (!isDraggingRef.current || filteredCards !== null) { return; }
+        if (!isDraggingRef.current) { return; }
         const dx = e.clientX - dragStartRef.current.x;
         const dy = e.clientY - dragStartRef.current.y;
         panRef.current.x = dragStartRef.current.panX + dx;
         panRef.current.y = dragStartRef.current.panY + dy;
         scheduleDraw();
-    }, [scheduleDraw, filteredCards]);
+    }, [scheduleDraw]);
 
     const stopDrag = useCallback(() => {
         isDraggingRef.current = false;
@@ -378,7 +390,10 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
             </div>
 
             {filteredCards === null ? (
+                // Distinct keys: without them React reuses one DOM node for canvas and
+                // results, and the canvas's imperative transform leaks into the list.
                 <div
+                    key="canvas"
                     ref={canvasRef}
                     className="float-canvas"
                 >
@@ -390,8 +405,9 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
                 </div>
             ) : (
                 <div
-                    className="float-search-results"
-                    onWheel={(e) => e.stopPropagation()}
+                    key="results"
+                    ref={canvasRef}
+                    className="float-canvas float-search-results"
                 >
                     {filteredCards.map(({ trace, parentId }) => (
                         <FloatCard key={trace.id} trace={trace} parentId={parentId} onNavigate={onNavigate} highlightTargets={highlightTargets} />
