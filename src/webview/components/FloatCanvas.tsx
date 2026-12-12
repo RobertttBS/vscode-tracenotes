@@ -133,10 +133,9 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
     // Tree view to restore when the search is cleared
     const treeViewRef = useRef<{ x: number; y: number; scale: number } | null>(null);
 
-    const parsedQuery = useMemo(() => {
-        const q = searchQuery.trim();
-        return q ? parseQuery(q) : null;
-    }, [searchQuery]);
+    // Keyed on the trimmed text: typing a space must not reset the results view
+    const trimmedQuery = searchQuery.trim();
+    const parsedQuery = useMemo(() => trimmedQuery ? parseQuery(trimmedQuery) : null, [trimmedQuery]);
 
     const flattenedTraces = useMemo(() => flattenTraces(traces), [traces]);
 
@@ -264,6 +263,8 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         searchInputRef.current?.focus();
     }, []);
 
+    const hasResults = !!filteredCards?.length;
+
     // Search results share the tree's canvas. Each new query starts centred under the
     // search bar at the current scale; clearing it restores the tree's pan and scale.
     useLayoutEffect(() => {
@@ -278,7 +279,8 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
             scaleRef.current = scale;
             treeViewRef.current = null;
         }
-    }, [parsedQuery, updateDimCache]);
+    // hasResults: the canvas may only mount after the query, when trace data changes
+    }, [parsedQuery, hasResults, updateDimCache]);
 
     // Apply transform imperatively so React re-renders (e.g. focusedId / traces updates)
     // never clobber the user's pan/zoom. Declared after the effect above on purpose.
@@ -294,6 +296,7 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
 
     const handleWheel = useCallback((e: React.WheelEvent) => {
         e.preventDefault();
+        if (!canvasRef.current) { return; } // "No results": nothing to pan or zoom
         if (e.ctrlKey || e.metaKey) {
             // Zoom toward cursor position
             const oldScale = scaleRef.current;
@@ -314,6 +317,7 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
     }, [scheduleDraw]);
 
     const handleMouseDown = useCallback((e: React.MouseEvent) => {
+        if (!canvasRef.current) { return; }
         // Only initiate drag on the overlay background, not on cards or search UI
         if ((e.target as HTMLElement).closest('.float-card')) { return; }
         // Suppress Windows browser auto-scroll mode triggered by middle mouse button
