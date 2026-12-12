@@ -1,31 +1,10 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { postMessage } from '../utils/messaging';
-import SyntaxHighlighter from 'react-syntax-highlighter/dist/esm/prism-light';
-import { vscDarkPlus, prism } from 'react-syntax-highlighter/dist/esm/styles/prism';
-import { useVSCodeTheme } from '../hooks/useVSCodeTheme';
+import { HighlightedCode, mapLanguage } from './HighlightedCode';
 import MarkdownNote from './MarkdownNote';
 import { handleListEnter, handleListIndent, type EditResult } from '../utils/listEditing';
 import { toggleBold, wrapSelection, WRAP_PAIRS } from '../utils/inlineFormatting';
-
-// Register only the languages we actually need (instead of bundling all ~300)
-import tsx from 'refractor/tsx';
-import typescript from 'refractor/typescript';
-import javascript from 'refractor/javascript';
-import python from 'refractor/python';
-import json from 'refractor/json';
-import bash from 'refractor/bash';
-import css from 'refractor/css';
-import markdown from 'refractor/markdown';
 import type { TracePoint, HighlightColor } from '../../types';
-
-SyntaxHighlighter.registerLanguage('tsx', tsx);
-SyntaxHighlighter.registerLanguage('typescript', typescript);
-SyntaxHighlighter.registerLanguage('javascript', javascript);
-SyntaxHighlighter.registerLanguage('python', python);
-SyntaxHighlighter.registerLanguage('json', json);
-SyntaxHighlighter.registerLanguage('bash', bash);
-SyntaxHighlighter.registerLanguage('css', css);
-SyntaxHighlighter.registerLanguage('markdown', markdown);
 
 interface TraceCardProps {
     trace: TracePoint;
@@ -39,52 +18,12 @@ interface TraceCardProps {
     showEnterGroup: boolean;
 }
 
-const HighlightedCode = React.memo<{
-    content: string;
-    lang: string;
-    syntaxStyle: Record<string, React.CSSProperties>;
-}>(({ content, lang, syntaxStyle }) => (
-    <SyntaxHighlighter
-        language={lang}
-        style={syntaxStyle}
-        customStyle={{
-            margin: 0,
-            padding: '12px',
-            fontSize: 'var(--vscode-editor-font-size, 12px)',
-            fontFamily: 'var(--vscode-editor-font-family, monospace)',
-            lineHeight: '1.5',
-            borderRadius: '0 0 4px 4px',
-            background: 'var(--vscode-editor-background)',
-            border: '1px solid var(--vscode-panel-border)',
-        }}
-        wrapLongLines
-    >
-        {content}
-    </SyntaxHighlighter>
-));
-HighlightedCode.displayName = 'HighlightedCode';
-
 /** Context-menu display order for the highlight colours; `satisfies` fails to compile if one is missing. */
 const HIGHLIGHT_COLORS = Object.keys({
     red: 0, blue: 0, green: 0, orange: 0, purple: 0, indigo: 0, brown: 0, yellow: 0,
 } satisfies Record<HighlightColor, 0>) as HighlightColor[];
 
-/** Map common VS Code languageIds to Prism language names */
-function mapLanguage(lang: string): string {
-    const map: Record<string, string> = {
-        typescriptreact: 'tsx',
-        javascriptreact: 'jsx',
-        shellscript: 'bash',
-        plaintext: 'text',
-    };
-    return map[lang] || lang;
-}
-
 const TraceCard: React.FC<TraceCardProps> = ({ trace, index, autoFocusNote, onCardClick, onUpdateNote, onRemove, onRelocate, onEnterGroup, showEnterGroup }) => {
-    const isLight = useVSCodeTheme();
-    const syntaxStyle = useMemo(() => {
-        return isLight ? prism : vscDarkPlus;
-    }, [isLight]);
 
     const [editing, setEditing] = useState(!!autoFocusNote);
     const [isRelocating, setIsRelocating] = useState(false);
@@ -324,7 +263,6 @@ const TraceCard: React.FC<TraceCardProps> = ({ trace, index, autoFocusNote, onCa
                         <HighlightedCode
                             content={trace.content}
                             lang={mapLanguage(trace.lang)}
-                            syntaxStyle={syntaxStyle}
                         />
                     </div>
                 )}

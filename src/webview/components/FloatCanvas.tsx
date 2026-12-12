@@ -1,7 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useCallback, useState, useMemo } from 'react';
 import { TracePoint } from '../../types';
 import { parseQuery, matchTrace, collectHighlightTargets } from '../utils/search';
-import { flattenTraces, highlightMatches } from '../utils/canvasHelpers';
+import { flattenTraces, highlightMatches, getHighlightSpans, mapSpansToNodeOffsets } from '../utils/canvasHelpers';
+import { HighlightedCode, mapLanguage } from './HighlightedCode';
+import MarkdownNote from './MarkdownNote';
+import { useVSCodeTheme } from '../hooks/useVSCodeTheme';
 
 export { flattenTraces, highlightMatches };
 
@@ -9,6 +12,19 @@ const INITIAL_SCALE = 0.6;
 const MIN_SCALE = 0.15;
 const MAX_SCALE = 1.5;
 const PAN_MARGIN = 100; // px of canvas content always kept within the viewport
+const SEARCH_HIGHLIGHT_NAME = 'float-search-highlight';
+// A search match never spans two of these.
+const HIGHLIGHT_BLOCKS = 'p, li, td, th, h1, h2, h3, h4, h5, h6, pre, .float-card-note, .float-card-code';
+
+const FLOAT_CODE_STYLE: React.CSSProperties = {
+    padding: 0,
+    fontSize: '11px',
+    lineHeight: '1.4',
+    borderRadius: 0,
+    background: 'none',
+    border: 'none',
+    overflow: 'visible',
+};
 
 interface FloatCanvasProps {
     traces: TracePoint[];
@@ -24,6 +40,7 @@ export interface FloatCardTrace {
     id: string;
     filePath: string;
     content: string;
+    lang?: string;
     note: string;
     highlight?: TracePoint['highlight'];
 }
@@ -36,9 +53,12 @@ interface FloatCardProps {
     idPrefix?: string;
     headerSlot?: React.ReactNode;
     isActive?: boolean;
+    /** Syntax-highlight code and render the note as markdown. `highlightTargets` is then not applied
+     *  by the card: FloatCanvas paints matches with the CSS Custom Highlight API. */
+    rich?: boolean;
 }
 
-export const FloatCard: React.FC<FloatCardProps> = React.memo(({ trace, parentId, onNavigate, highlightTargets, idPrefix = 'float-card', headerSlot, isActive }) => {
+export const FloatCard: React.FC<FloatCardProps> = React.memo(({ trace, parentId, onNavigate, highlightTargets, idPrefix = 'float-card', headerSlot, isActive, rich }) => {
     const fileName = trace.filePath ? trace.filePath.replace(/\\/g, '/').split('/').pop() ?? trace.filePath : '';
 
     const classNames = [
@@ -63,14 +83,31 @@ export const FloatCard: React.FC<FloatCardProps> = React.memo(({ trace, parentId
                 <div className="float-card-filename">{fileName}</div>
             )}
             {trace.content && (
-                <pre className="float-card-code"><code>
-                    {highlightTargets?.length ? highlightMatches(trace.content, highlightTargets) : trace.content}
-                </code></pre>
+                rich ? (
+                    <div className="float-card-code">
+                        <HighlightedCode
+                            content={trace.content}
+                            lang={mapLanguage(trace.lang ?? '')}
+                            customStyle={FLOAT_CODE_STYLE}
+                        />
+                    </div>
+                ) : (
+                    <pre className="float-card-code"><code>
+                        {highlightTargets?.length ? highlightMatches(trace.content, highlightTargets) : trace.content}
+                    </code></pre>
+                )
             )}
             {trace.note && (
-                <div className="float-card-note">
-                    {highlightTargets?.length ? highlightMatches(trace.note, highlightTargets) : trace.note}
-                </div>
+                rich ? (
+                    <MarkdownNote
+                        note={trace.note}
+                        className="float-card-note"
+                    />
+                ) : (
+                    <div className="float-card-note">
+                        {highlightTargets?.length ? highlightMatches(trace.note, highlightTargets) : trace.note}
+                    </div>
+                )
             )}
         </div>
     );
@@ -96,6 +133,7 @@ const FloatTree: React.FC<FloatTreeProps> = React.memo(({ traces, parentId, onNa
                             parentId={parentId}
                             onNavigate={onNavigate}
                             isActive={trace.id === focusedId}
+                            rich
                         />
                         {trace.children && trace.children.length > 0 && (
                             <div className="float-children">
@@ -145,6 +183,8 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
             matchTrace(parsedQuery, (trace.note ?? '') + '\n' + (trace.content ?? ''))
         );
     }, [parsedQuery, flattenedTraces]);
+
+    const isLight = useVSCodeTheme();
 
     const highlightTargets = useMemo(() => {
         if (!parsedQuery) return [];
@@ -294,6 +334,53 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
         return () => cancelAnimationFrame(raf);
     }, [filteredCards, traces, updateDimCache]);
 
+    // Highlight search matches in rich results via CSS Custom Highlight API without mutating DOM
+    useEffect(() => {
+        const highlights = typeof CSS !== 'undefined'
+            ? (CSS.highlights as (HighlightRegistry & { set(key: string, value: Highlight): unknown; delete(key: string): boolean }) | undefined)
+            : undefined;
+        if (!highlights || typeof Highlight === 'undefined') {
+            return;
+        }
+        if (!filteredCards?.length || !highlightTargets.length || !canvasRef.current) {
+            highlights.delete(SEARCH_HIGHLIGHT_NAME);
+            return;
+        }
+
+        const ranges: Range[] = [];
+        const blocks = new Map<Element, Text[]>();
+        canvasRef.current.querySelectorAll('.float-card-code, .float-card-note').forEach((el) => {
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            let node: Node | null;
+            while ((node = walker.nextNode())) {
+                const block = node.parentElement!.closest(HIGHLIGHT_BLOCKS)!;
+                const nodes = blocks.get(block);
+                if (nodes) { nodes.push(node as Text); } else { blocks.set(block, [node as Text]); }
+            }
+        });
+        for (const nodes of blocks.values()) {
+            const spans = getHighlightSpans(nodes.map(n => n.data).join(''), highlightTargets);
+            if (!spans.length) { continue; }
+            const lengths = nodes.map(n => n.length);
+            for (const { startNode, startOffset, endNode, endOffset } of mapSpansToNodeOffsets(lengths, spans)) {
+                const range = document.createRange();
+                range.setStart(nodes[startNode], startOffset);
+                range.setEnd(nodes[endNode], endOffset);
+                ranges.push(range);
+            }
+        }
+
+        if (ranges.length > 0) {
+            highlights.set(SEARCH_HIGHLIGHT_NAME, new Highlight(...ranges));
+        } else {
+            highlights.delete(SEARCH_HIGHLIGHT_NAME);
+        }
+
+        return () => {
+            highlights.delete(SEARCH_HIGHLIGHT_NAME);
+        };
+    }, [highlightTargets, filteredCards, isLight]);
+
     const handleWheel = useCallback((e: React.WheelEvent) => {
         e.preventDefault();
         if (!canvasRef.current) { return; } // "No results": nothing to pan or zoom
@@ -414,7 +501,7 @@ const FloatCanvas: React.FC<FloatCanvasProps> = ({ traces, currentGroupId, focus
                     className="float-canvas float-search-results"
                 >
                     {filteredCards.map(({ trace, parentId }) => (
-                        <FloatCard key={trace.id} trace={trace} parentId={parentId} onNavigate={onNavigate} highlightTargets={highlightTargets} />
+                        <FloatCard key={trace.id} trace={trace} parentId={parentId} onNavigate={onNavigate} rich />
                     ))}
                 </div>
             )}

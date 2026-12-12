@@ -326,6 +326,10 @@ kbd {
   cursor: pointer;
 }
 
+.markdown-note input[type="checkbox"]:disabled {
+  cursor: default;
+}
+
 .note-placeholder {
   opacity: 0.4;
   font-style: italic;
@@ -1163,6 +1167,19 @@ code {
   overflow: hidden;
 }
 
+.float-card-code pre {
+  margin: 0;
+}
+
+.float-card-code code {
+  font-size: inherit !important;
+  line-height: inherit !important;
+  font-family: inherit !important;
+  white-space: pre-wrap !important;
+  word-break: break-all !important;
+  text-shadow: none !important; /* Prism's light theme sets a white one; hazy on tinted cards */
+}
+
 .float-card-note {
   font-size: 12px;
   color: var(--vscode-editor-foreground);
@@ -1173,6 +1190,10 @@ code {
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.4;
+}
+
+.float-card-note.markdown-note {
+  white-space: normal;
 }
 
 /* ─── Float Card Highlight Colors (mirrors trace-card highlight rules) ─────── */
@@ -1276,6 +1297,10 @@ code {
   color: inherit;
   border-radius: 2px;
   padding: 0 1px;
+}
+
+::highlight(float-search-highlight) {
+  background-color: var(--vscode-tracenotes-searchMatchBackground, rgba(255, 200, 0, 0.35));
 }
 
 .float-search-empty {

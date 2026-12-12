@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import React from 'react';
-import { flattenTraces, getHighlightSpans, highlightMatches } from './canvasHelpers';
+import { flattenTraces, getHighlightSpans, highlightMatches, mapSpansToNodeOffsets } from './canvasHelpers';
 import { MAX_DEPTH, type TracePoint } from '../../types';
 
 const makeTrace = (id: string, children?: TracePoint[]): TracePoint => ({
@@ -60,6 +60,12 @@ describe('highlightMatches & getHighlightSpans', () => {
         ]);
     });
 
+    it('keeps offsets inside the original text when lowercasing would lengthen it', () => {
+        expect(getHighlightSpans('İİ foo', ['foo'])).toEqual([{ start: 3, end: 6 }]);
+        expect(getHighlightSpans('İstanbul', ['İstanbul'])).toEqual([{ start: 0, end: 8 }]);
+        expect(getHighlightSpans('bin', ['İ'])).toEqual([]);
+    });
+
     it('renders React <mark> elements preserving original casing from text', () => {
         const mergedNodes = highlightMatches('Hello FooBar world', ['foo', 'oobar']) as React.ReactNode[];
         expect(Array.isArray(mergedNodes)).toBe(true);
@@ -75,5 +81,31 @@ describe('highlightMatches & getHighlightSpans', () => {
         expect(adjacentNodes).toHaveLength(4);
         expect((adjacentNodes[1] as React.ReactElement<{ children: string }>).props.children).toBe('Foo');
         expect((adjacentNodes[2] as React.ReactElement<{ children: string }>).props.children).toBe('Bar');
+    });
+});
+
+describe('mapSpansToNodeOffsets', () => {
+    it('maps concatenated text spans back to text-node ranges across token boundaries', () => {
+        // Simulate Prism-highlighted tokens: ["const ", "foo", "Bar", " = 1;"]
+        const segments = ['const ', 'foo', 'Bar', ' = 1;'];
+        const lengths = segments.map(s => s.length);
+        const spans = getHighlightSpans(segments.join(''), ['foobar', 'const']);
+
+        expect(mapSpansToNodeOffsets(lengths, spans)).toEqual([
+            { startNode: 0, startOffset: 0, endNode: 0, endOffset: 5 },
+            { startNode: 1, startOffset: 0, endNode: 2, endOffset: 3 },
+        ]);
+
+        // Skips empty segments and handles adjacent spans within and across nodes
+        expect(mapSpansToNodeOffsets([0, 2, 0, 3], [
+            { start: 0, end: 2 },
+            { start: 2, end: 4 },
+        ])).toEqual([
+            { startNode: 1, startOffset: 0, endNode: 1, endOffset: 2 },
+            { startNode: 3, startOffset: 0, endNode: 3, endOffset: 2 },
+        ]);
+
+        expect(mapSpansToNodeOffsets([], [{ start: 0, end: 1 }])).toEqual([]);
+        expect(mapSpansToNodeOffsets([3], [])).toEqual([]);
     });
 });
